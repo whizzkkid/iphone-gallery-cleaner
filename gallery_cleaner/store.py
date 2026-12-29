@@ -12,7 +12,7 @@ import numpy as np
 _FIELDS = (
     "name", "size", "mtime", "taken", "width", "height", "camera", "lens",
     "screenshot", "selfie", "live", "favorite", "burst", "sidecars",
-    "ver", "err", "q", "dhash", "content", "conf", "content2", "cat_manual", "decision", "gone", "dup",
+    "ver", "err", "q", "dhash", "content", "conf", "content2", "cat_manual", "per_manual", "decision", "gone", "dup",
 )
 
 
@@ -46,6 +46,7 @@ class Item:
         self.conf: float = 0.0
         self.content2: Optional[str] = None
         self.cat_manual: Optional[str] = None  # 내가 직접 바꾼 분류
+        self.per_manual: Optional[str] = None  # 내가 직접 옮긴 기간 (periods.Scheme.manual_for 참고)
         self.decision: Optional[str] = None    # 'keep' | 'delete' | None(자동)
         self.gone: bool = False                # 이미 삭제(휴지통 이동)됨
         self.dup: Optional[int] = None         # 같은 사진의 복사본 묶음 번호

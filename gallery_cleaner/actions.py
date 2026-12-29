@@ -53,51 +53,95 @@ def default_destination(source: Source) -> str:
     return str(Path(root) / DEFAULT_DEST_NAME) if root else ""
 
 
-def classify_plan(library: Library, cats: Optional[Iterable[str]] = None) -> Dict[str, List[Any]]:
-    """남길 사진을 분류별로 모은다. {분류 id: [Item...]}"""
-    wanted = set(cats) if cats else None
-    plan: Dict[str, List[Any]] = {}
+def bucket_id(keys: Iterable[str]) -> str:
+    return "|".join(keys)
+
+
+def classify_plan(library: Library, buckets: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """남길 사진을 현재 분류 방법대로 모은다.
+
+    {묶음 id: {"keys": (기준별 값...), "parts": [폴더 이름...], "label": 보여 줄 이름, "items": [Item...]}}
+    기준이 둘이면(예: 기간 → 내용) parts 도 둘이어서 폴더 안에 폴더가 생긴다.
+    """
+    wanted = set(buckets) if buckets else None
+    scheme = library.scheme
+    plan: Dict[str, Dict[str, Any]] = {}
     with library.lock:
         for item in library.alive():
             if library.effective(item) == "delete":
                 continue
-            cat = library.category(item)
-            if wanted is not None and cat not in wanted:
+            keys = library.bucket(item)
+            bid = bucket_id(keys)
+            if wanted is not None and bid not in wanted:
                 continue
-            plan.setdefault(cat, []).append(item)
-    return plan
+            group = plan.get(bid)
+            if group is None:
+                parts = [scheme.folder(k) if dim == "period" else categories.label_of(k) for dim, k in zip(scheme.dims, keys)]
+                group = plan[bid] = {"keys": keys, "parts": parts, "label": " · ".join(parts), "items": []}
+            group["items"].append(item)
+        ordered = library.bucket_order(group["keys"] for group in plan.values())
+    return {bucket_id(keys): plan[bucket_id(keys)] for keys in ordered}     # 화면에 보이는 순서대로
 
 
-def apply_classify_folder(library: Library, source: Source, dest: str, cats: Optional[Iterable[str]] = None, mode: str = "move") -> Dict[str, Any]:
-    """폴더 모드: 분류 이름의 하위 폴더를 만들고 사진을 옮기거나 복사한다."""
+def _make_dirs(folder: Path, created: List[str]) -> None:
+    """폴더를 만들고, 이번에 새로 만든 폴더를 created 에 적어 둔다 (되돌릴 때 지우기 위해)."""
+    missing = []
+    current = folder
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for path in reversed(missing):
+        path.mkdir(exist_ok=True)
+        created.append(str(path))
+
+
+def _tidy_dirs(library: Library, more: Iterable[str] = ()) -> None:
+    """이 프로그램이 만든 분류 폴더 가운데 비어 있는 것을 지운다. (다른 폴더는 건드리지 않는다)"""
+    made = set(library.store.get_meta("made_dirs", [])) | set(more)
+    for path in sorted(made, key=len, reverse=True):
+        try:
+            os.rmdir(path)      # 비어 있을 때만 지워진다
+        except OSError:
+            pass
+    library.store.set_meta("made_dirs", sorted(p for p in made if os.path.isdir(p)))
+
+
+def apply_classify_folder(library: Library, source: Source, dest: str, buckets: Optional[Iterable[str]] = None, mode: str = "move") -> Dict[str, Any]:
+    """폴더 모드: 분류 이름(기간·내용)의 하위 폴더를 만들고 사진을 옮기거나 복사한다."""
     root: Path = source.root  # type: ignore[attr-defined]
     dest_root = Path(dest).expanduser() if dest else root / DEFAULT_DEST_NAME
     if not dest_root.is_absolute():
         dest_root = root / dest_root
-    dest_root.mkdir(parents=True, exist_ok=True)
     dest_root = dest_root.resolve()
+    created: List[str] = []
+    try:
+        _make_dirs(dest_root, created)
+    except OSError as exc:
+        raise SourceError("담을 위치를 만들 수 없습니다: %s" % exc)
     inside = True
     try:
         dest_root.relative_to(root)
     except ValueError:
         inside = False
 
-    plan = classify_plan(library, cats)
+    plan = classify_plan(library, buckets)
     moves: List[Dict[str, Any]] = []
     counts: Dict[str, int] = {}
     failed: List[Dict[str, str]] = []
     taken: set = set()
     changed = []
-    for cat, items in plan.items():
-        folder = dest_root / categories.label_of(cat)
-        for item in items:
+    for bid, group in plan.items():
+        folder = dest_root.joinpath(*group["parts"])
+        for item in group["items"]:
             try:
                 src = source.path(item.key)  # type: ignore[attr-defined]
                 if not src.exists():
                     continue
                 if src.parent.resolve() == folder:
                     continue  # 이미 그 폴더에 있다
-                folder.mkdir(parents=True, exist_ok=True)
+                _make_dirs(folder, created)
                 target = _unique(folder / src.name, taken)
                 pairs = [(src, target)]
                 for side in item.sidecars:
@@ -111,7 +155,7 @@ def apply_classify_folder(library: Library, source: Source, dest: str, cats: Opt
                     else:
                         shutil.move(str(a), str(b))
                         record["files"].append([str(b), str(a)])
-                counts[cat] = counts.get(cat, 0) + 1
+                counts[bid] = counts.get(bid, 0) + 1
                 if mode != "copy":
                     if inside:
                         library.rekey(item, os.path.relpath(str(target), str(root)))
@@ -130,10 +174,12 @@ def apply_classify_folder(library: Library, source: Source, dest: str, cats: Opt
                 library.invalidate()
                 library.regroup()
     if moves:
-        (library.workdir / UNDO_FILE).write_text(json.dumps({"time": time.time(), "dest": str(dest_root), "moves": moves}, ensure_ascii=False), encoding="utf-8")
+        log = {"time": time.time(), "dest": str(dest_root), "dirs": created, "moves": moves}
+        (library.workdir / UNDO_FILE).write_text(json.dumps(log, ensure_ascii=False), encoding="utf-8")
+    _tidy_dirs(library, created)    # 아무것도 담기지 않았거나 다 옮겨 가서 빈 폴더는 남기지 않는다
     return {
         "mode": mode, "dest": str(dest_root), "total": sum(counts.values()),
-        "by_category": [{"id": c, "label": categories.label_of(c), "count": n} for c, n in counts.items()],
+        "by_category": [{"id": bid, "label": plan[bid]["label"], "count": n} for bid, n in counts.items()],
         "failed": failed[:50], "failed_count": len(failed), "can_undo": bool(moves),
     }
 
@@ -150,13 +196,14 @@ def undo_classify(library: Library, source: Source) -> Dict[str, Any]:
     log = json.loads(log_path.read_text(encoding="utf-8"))
     restored, failed = 0, 0
     changed = []
+    remade: List[str] = []
     with library.lock:
         for record in log.get("moves", []):
             ok = True
             for new, old in record.get("files", []):
                 try:
                     if os.path.exists(new) and not os.path.exists(old):
-                        os.makedirs(os.path.dirname(old), exist_ok=True)
+                        _make_dirs(Path(os.path.dirname(old)), remade)
                         shutil.move(new, old)
                     else:
                         ok = False
@@ -174,32 +221,23 @@ def undo_classify(library: Library, source: Source) -> Dict[str, Any]:
         library.store.save(changed)
         library.invalidate()
         library.regroup()
-    # 비어 버린 분류 폴더는 정리한다
-    dest = Path(log.get("dest", ""))
-    if dest.is_dir():
-        for sub in dest.iterdir():
-            if sub.is_dir():
-                try:
-                    sub.rmdir()
-                except OSError:
-                    pass
-        try:
-            dest.rmdir()
-        except OSError:
-            pass
+    # 비어 버린 분류 폴더는 정리한다 (이 프로그램이 만든 폴더만)
+    _tidy_dirs(library, list(log.get("dirs", [])) + remade)
     log_path.unlink()
     return {"restored": restored, "failed_count": failed}
 
 
-def apply_classify_photos(library: Library, source: Source, cats: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+def apply_classify_photos(library: Library, source: Source, buckets: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     """사진 앱 모드: '정리 · 분류이름' 앨범에 사진을 넣는다. (사진 자체는 그대로)"""
     from .sources.photos import ALBUM_PREFIX
 
-    plan = classify_plan(library, cats)
-    mapping = {ALBUM_PREFIX + categories.label_of(cat): [it.key for it in items] for cat, items in plan.items()}
+    plan = classify_plan(library, buckets)
+    # 사진 앱은 앨범을 만든 순서대로 보여 주므로, 기간별일 때는 오래된 기간부터 만든다
+    order = list(reversed(list(plan))) if library.scheme.uses_period else list(plan)
+    mapping = {ALBUM_PREFIX + plan[bid]["label"]: [it.key for it in plan[bid]["items"]] for bid in order}
     result = source.add_to_albums(mapping)  # type: ignore[attr-defined]
-    title_to_cat = {ALBUM_PREFIX + categories.label_of(cat): cat for cat in plan}
-    counts = [{"id": title_to_cat.get(t, ""), "label": t, "count": n} for t, n in result.get("albums", {}).items()]
+    title_to_id = {ALBUM_PREFIX + plan[bid]["label"]: bid for bid in plan}
+    counts = [{"id": title_to_id.get(t, ""), "label": t, "count": n} for t, n in result.get("albums", {}).items()]
     failed = [{"name": t, "reason": r} for t, r in result.get("failed", {}).items()]
     return {"mode": "album", "dest": "사진 앱 앨범", "total": sum(c["count"] for c in counts), "by_category": counts, "failed": failed, "failed_count": len(failed), "can_undo": False}
 

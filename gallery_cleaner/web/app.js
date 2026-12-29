@@ -13,8 +13,8 @@
     tab: "bad",
     bad: { reason: "", items: [], total: 0, reasons: {} },
     sim: { filter: "todo", groups: [], total: 0 },
-    cls: { cat: "", items: [], total: 0, selected: new Set(), cats: [] },
-    fin: { items: [], total: 0, bytes: 0, cats: [], deleteResult: null, classifyResult: null },
+    cls: { k0: "", k1: "", items: [], total: 0, selected: new Set(), tree: null },
+    fin: { items: [], total: 0, bytes: 0, buckets: [], deleteResult: null, classifyResult: null },
     pollTimer: null,
   };
 
@@ -165,7 +165,7 @@
       <div class="steps">
         <div><b>① 잘못 찍힌 사진</b><span>흐림·손떨림·너무 어두운 사진을 찾아 줍니다.</span></div>
         <div><b>② 비슷한 사진</b><span>연달아 찍은 사진 중 남길 한 장을 고릅니다.</span></div>
-        <div><b>③ 분류</b><span>인물·음식·풍경·문서 등으로 나눕니다.</span></div>
+        <div><b>③ 분류</b><span>인물·음식·풍경 같은 내용별로, 또는 찍은 기간별로 나눕니다.</span></div>
       </div>
     </div>`);
     app.appendChild(root);
@@ -543,40 +543,66 @@
   }
 
   // ---------- ③ 분류 ----------
+  const DIM_WORD = { content: "분류", period: "기간" };
+
   async function renderCls(pane) {
     const C = S.cls;
     C.selected = new Set();
     C.items = [];
-    C.cats = (await api("categories")).categories;
-    if (!C.cat || !C.cats.some((c) => c.id === C.cat && c.count)) {
-      const firstWith = C.cats.find((c) => c.count);
-      C.cat = firstWith ? firstWith.id : "";
-    }
+    const tree = C.tree = await api("buckets");
+    const cfg = S.status.classify;
+    const [dim0, dim1] = tree.dims;
+    const usesPeriod = tree.dims.includes("period");
+    let cur = tree.nav.find((n) => n.key === C.k0 && n.count);
+    if (!cur) { cur = tree.nav.find((n) => n.count); C.k0 = cur ? cur.key : ""; C.k1 = ""; }
+    if (C.k1 && !(cur && cur.sub.some((s) => s.key === C.k1))) C.k1 = "";
     const load = async () => {
-      const r = await api(`items?cat=${encodeURIComponent(C.cat)}&offset=${C.items.length}&limit=${PAGE}`);
+      const r = await api(`items?k0=${encodeURIComponent(C.k0)}&k1=${encodeURIComponent(C.k1)}&offset=${C.items.length}&limit=${PAGE}`);
       C.total = r.total;
       return r.items;
     };
-    if (C.cat) C.items = await load();
+    if (C.k0) C.items = await load();
     const hasAi = S.status.counts.has_ai;
+    const usesContent = tree.dims.includes("content");
     const clsCard = (item) => `<div class="card ${item.state === "delete" ? "delete" : ""}" data-id="${item.id}" title="${esc(item.name)} · ${esc(when(item.taken))}">
         <img loading="lazy" decoding="async" src="${thumb(item.id)}" alt="">
         <button class="zoom" data-zoom title="크게 보기" aria-label="크게 보기">⤢</button>
         <span class="tick">✓</span>
         ${item.state === "delete" ? `<div class="badges"><span class="badge">삭제 예정</span></div>` : ""}
       </div>`;
-    pane.innerHTML = `${hasAi ? "" : `<div class="banner">ℹ️ <span>AI 모델 없이 스캔되어 스크린샷·셀카 외에는 ‘기타’로 분류되었습니다. 인터넷에 연결한 뒤 ‘다시 스캔’을 누르면 내용별로 분류합니다.</span></div>`}
+    const options = (map, selected) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${selected === k ? "selected" : ""}>${esc(v)}</option>`).join("");
+    const hint = dim0 === "period"
+      ? "날짜가 맞지 않는 사진은 눌러서 선택한 뒤 아래에서 다른 기간으로 옮길 수 있습니다."
+      : "잘못 분류된 사진은 눌러서 선택한 뒤 아래에서 다른 분류로 옮길 수 있습니다.";
+    pane.innerHTML = `${hasAi || !usesContent ? "" : `<div class="banner">ℹ️ <span>AI 모델 없이 스캔되어 스크린샷·셀카 외에는 ‘기타’로 분류되었습니다. 인터넷에 연결한 뒤 ‘다시 스캔’을 누르면 내용별로 분류합니다.</span></div>`}
+      <div class="toolbar">
+        <label class="field">분류 방법
+          <select class="select" id="cls-scheme">${options(S.options.schemes, cfg.scheme)}</select></label>
+        ${usesPeriod ? `<label class="field">기간 단위
+          <select class="select" id="cls-unit">${options(S.options.units, cfg.unit)}</select></label>
+        <button class="btn small" id="cls-periods">📌 기간 직접 정하기${cfg.custom.length ? ` <b>${num(cfg.custom.length)}</b>` : ""}</button>` : ""}
+      </div>
+      <p class="hint">${usesPeriod
+        ? "사진을 <b>찍은 날짜</b>로 나눕니다. 여행·행사처럼 따로 모으고 싶은 날은 ‘기간 직접 정하기’에서 이름을 붙이세요."
+        : "사진에 찍힌 <b>내용</b>으로 나눕니다. 찍은 시기별로 나누려면 ‘분류 방법’을 바꾸세요."}
+        폴더·앨범으로 실제로 나누는 것은 ‘정리 실행’ 탭에서 합니다.</p>
       <div class="split">
-        <nav class="catlist">${C.cats.map((c) => `<button class="cat ${c.id === C.cat ? "active" : ""} ${c.count ? "" : "zero"}" data-cat="${c.id}"><span>${c.icon}</span>${esc(c.label)}<span class="n">${num(c.count)}</span></button>`).join("")}</nav>
+        <nav class="catlist">${tree.nav.map((n) => `<button class="cat ${n.key === C.k0 ? "active" : ""} ${n.count ? "" : "zero"}" data-k0="${esc(n.key)}" title="${esc(n.detail || n.label)}">
+            <span>${n.icon}</span><span class="cat-label">${esc(n.label)}${n.detail ? `<small>${esc(n.detail)}</small>` : ""}</span><span class="n">${num(n.count)}</span></button>`).join("")}</nav>
         <div>
-          <p class="hint">잘못 분류된 사진은 눌러서 선택한 뒤 아래에서 다른 분류로 옮길 수 있습니다. 폴더·앨범으로 실제로 나누는 것은 ‘정리 실행’ 탭에서 합니다.</p>
+          ${dim1 && cur ? `<div class="chips" id="cls-sub">
+            <button class="chip ${C.k1 === "" ? "active" : ""}" data-k1="">전체 <b>${num(cur.count)}</b></button>
+            ${cur.sub.map((s) => `<button class="chip ${C.k1 === s.key ? "active" : ""}" data-k1="${esc(s.key)}">${s.icon} ${esc(s.label)} <b>${num(s.count)}</b></button>`).join("")}
+          </div>` : ""}
+          <p class="hint">${hint}</p>
           <div class="grid" id="cls-grid">${C.items.map(clsCard).join("")}</div>
-          ${C.items.length ? "" : `<div class="empty"><h2>이 분류에는 사진이 없습니다</h2></div>`}
+          ${C.items.length ? "" : `<div class="empty"><h2>${tree.nav.some((n) => n.count) ? "여기에는 사진이 없습니다" : "분류할 사진이 없습니다"}</h2></div>`}
           <div id="cls-more"></div>
           <div class="selbar" id="selbar" hidden>
             <span id="sel-count"></span>
-            <select id="sel-target">${C.cats.filter((c) => c.id !== C.cat).map((c) => `<option value="${c.id}">${c.icon} ${esc(c.label)}</option>`).join("")}</select>
-            <button class="btn small" id="sel-move">이 분류로 옮기기</button>
+            <select id="sel-target">${tree.targets.filter((t) => t.key !== C.k0).map((t) => `<option value="${esc(t.key)}">${t.icon} ${esc(t.label)}</option>`).join("")}
+              <option value="">↩︎ 자동 분류로 되돌리기</option></select>
+            <button class="btn small" id="sel-move">이 ${DIM_WORD[dim0]}${dim0 === "period" ? "으" : ""}로 옮기기</button>
             <button class="btn small" id="sel-clear">선택 해제</button>
           </div>
         </div>
@@ -604,17 +630,145 @@
       card.classList.toggle("selected", C.selected.has(id));
       syncSel();
     };
-    pane.querySelectorAll("[data-cat]").forEach((b) => { b.onclick = () => { C.cat = b.dataset.cat; switchTab("cls"); }; });
+    pane.querySelectorAll("[data-k0]").forEach((b) => { b.onclick = () => { C.k0 = b.dataset.k0; C.k1 = ""; switchTab("cls"); }; });
+    pane.querySelectorAll("[data-k1]").forEach((b) => { b.onclick = () => { C.k1 = b.dataset.k1; switchTab("cls"); }; });
     pane.querySelector("#sel-clear").onclick = () => { C.selected.clear(); grid.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected")); syncSel(); };
     pane.querySelector("#sel-move").onclick = async () => {
       try {
         const target = pane.querySelector("#sel-target").value;
         const n = C.selected.size;
-        await api("category", { ids: [...C.selected], cat: target });
-        toast(`${num(n)}장을 옮겼습니다.`);
+        await api("assign", { ids: [...C.selected], dim: dim0, key: target });
+        toast(target ? `${num(n)}장을 옮겼습니다.` : `${num(n)}장을 자동 분류로 되돌렸습니다.`);
         switchTab("cls");
       } catch (e) { fail(e); }
     };
+    const change = async (payload) => {
+      try { S.status = await api("classify", payload); C.k0 = ""; C.k1 = ""; switchTab("cls"); } catch (e) { fail(e); switchTab("cls"); }
+    };
+    pane.querySelector("#cls-scheme").onchange = (e) => change({ scheme: e.target.value });
+    const unit = pane.querySelector("#cls-unit");
+    if (unit) unit.onchange = (e) => change({ unit: e.target.value });
+    const editor = pane.querySelector("#cls-periods");
+    if (editor) editor.onclick = () => openPeriodEditor(() => switchTab("cls")).catch(fail);
+  }
+
+  // ---------- 기간 직접 정하기 ----------
+  async function openPeriodEditor(onClose) {
+    const wrap = document.getElementById("modal");
+    let data = await api("periods");
+    const form = { name: "", start: "", end: "" };
+    const box = el(`<div class="modal wide" role="dialog" aria-modal="true">
+      <h2>기간 직접 정하기</h2>
+      <div class="body">
+        <p>여행·행사처럼 따로 모으고 싶은 날에 이름을 붙이세요. 그 기간에 찍은 사진은 <b>그 이름의 폴더(앨범)</b>로 분류됩니다. 나머지 사진은 ‘기간 단위’대로 나뉩니다.</p>
+        <div class="period-form">
+          <input class="input" id="pe-name" maxlength="60" placeholder="이름 (예: 제주도 여행)" autocomplete="off">
+          <input class="input date" type="date" id="pe-start" aria-label="시작하는 날">
+          <span>~</span>
+          <input class="input date" type="date" id="pe-end" aria-label="끝나는 날">
+          <button class="btn primary" id="pe-add">추가</button>
+        </div>
+        <p class="note" id="pe-range"></p>
+        <h3>내가 정한 기간 <span id="pe-count"></span></h3>
+        <div id="pe-rows"></div>
+        <div id="pe-sugg"></div>
+      </div>
+      <div class="actions"><button class="btn primary" data-close>완료</button></div>
+    </div>`);
+    wrap.innerHTML = "";
+    wrap.appendChild(box);
+    wrap.hidden = false;
+    const $ = (sel) => box.querySelector(sel);
+    const current = () => S.status.classify.custom.map((c) => ({ id: c.id, name: c.name, start: c.start, end: c.end }));
+
+    const drawRows = () => {
+      $("#pe-count").textContent = data.custom.length ? `${num(data.custom.length)}개` : "";
+      $("#pe-rows").innerHTML = data.custom.length
+        ? data.custom.map((c) => `<div class="period-row" data-id="${esc(c.id)}">
+            <input class="input" data-f="name" maxlength="60" value="${esc(c.name)}" aria-label="이름">
+            <input class="input date" type="date" data-f="start" value="${esc(c.start)}" aria-label="시작하는 날">
+            <span>~</span>
+            <input class="input date" type="date" data-f="end" value="${esc(c.end)}" aria-label="끝나는 날">
+            <span class="n" data-n>${num(c.count)}장</span>
+            <button class="btn small ghost" data-del title="이 기간을 지웁니다 (사진은 지워지지 않습니다)">지우기</button>
+          </div>`).join("")
+        : `<p class="note">아직 정한 기간이 없습니다. 위에 이름과 날짜를 넣고 ‘추가’를 누르세요.</p>`;
+    };
+    const drawCounts = () => {
+      data.custom.forEach((c) => {
+        const n = box.querySelector(`.period-row[data-id="${c.id}"] [data-n]`);
+        if (n) n.textContent = `${num(c.count)}장`;
+      });
+    };
+    const drawSuggestions = () => {
+      $("#pe-range").textContent = data.first
+        ? `사진이 있는 날짜: ${data.first} ~ ${data.last}` + (data.undated ? ` · 날짜를 알 수 없는 사진 ${num(data.undated)}장` : "")
+        : "";
+      $("#pe-sugg").innerHTML = data.suggestions.length
+        ? `<h3>사진을 많이 찍은 날 <small>누르면 위 칸에 날짜가 채워집니다</small></h3>
+          <div class="suggest-list">${data.suggestions.map((s) => `<button class="suggest" data-start="${s.start}" data-end="${s.end}">
+            <span class="thumbs">${s.samples.map((id) => `<img loading="lazy" src="${thumb(id)}" alt="">`).join("")}</span>
+            <span class="what"><b>${esc(s.label)}</b><span>${num(s.count)}장</span></span></button>`).join("")}</div>`
+        : "";
+    };
+    const save = async (next) => {
+      try {
+        S.status = await api("classify", { custom: next });
+        data = await api("periods");
+        return true;
+      } catch (e) { fail(e); return false; }
+    };
+    const close = () => {
+      wrap.hidden = true; wrap.innerHTML = ""; wrap.onclick = null;
+      document.removeEventListener("keydown", onKey, true);
+      if (onClose) onClose();
+    };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+    document.addEventListener("keydown", onKey, true);
+
+    const add = async () => {
+      form.name = $("#pe-name").value.trim(); form.start = $("#pe-start").value; form.end = $("#pe-end").value || form.start;
+      if (!form.name) { $("#pe-name").focus(); return toast("기간 이름을 입력해 주세요.", true); }
+      if (!form.start) { $("#pe-start").focus(); return toast("시작하는 날을 선택해 주세요.", true); }
+      if (form.end < form.start) [form.start, form.end] = [form.end, form.start];
+      if (await save(current().concat([{ name: form.name, start: form.start, end: form.end }]))) {
+        $("#pe-name").value = ""; $("#pe-start").value = ""; $("#pe-end").value = "";
+        drawRows(); drawSuggestions();
+        $("#pe-name").focus();
+      }
+    };
+    $("#pe-add").onclick = add;
+    $("#pe-name").onkeydown = (e) => { if (e.key === "Enter") add(); };
+    $("#pe-start").onchange = () => { if (!$("#pe-end").value || $("#pe-end").value < $("#pe-start").value) $("#pe-end").value = $("#pe-start").value; };
+
+    $("#pe-rows").onchange = async (e) => {
+      const row = e.target.closest(".period-row");
+      if (!row) return;
+      const get = (f) => row.querySelector(`[data-f="${f}"]`);
+      // 시작과 끝이 뒤집히면 방금 고친 쪽에 맞춘다
+      if (get("start").value && get("end").value && get("end").value < get("start").value) {
+        if (e.target.dataset.f === "start") get("end").value = get("start").value; else get("start").value = get("end").value;
+      }
+      const next = current().map((c) => (c.id === row.dataset.id ? { id: c.id, name: get("name").value, start: get("start").value, end: get("end").value } : c));
+      if (await save(next)) { drawCounts(); drawSuggestions(); } else { drawRows(); }
+    };
+    wrap.onclick = async (e) => {
+      if (e.target === wrap || e.target.closest("[data-close]")) return close();
+      const del = e.target.closest("[data-del]");
+      if (del) {
+        const id = del.closest(".period-row").dataset.id;
+        if (await save(current().filter((c) => c.id !== id))) { drawRows(); drawSuggestions(); }
+        return;
+      }
+      const sug = e.target.closest(".suggest");
+      if (sug) {
+        $("#pe-start").value = sug.dataset.start; $("#pe-end").value = sug.dataset.end;
+        $("#pe-name").focus();
+        $("#pe-name").scrollIntoView({ block: "nearest" });
+      }
+    };
+    drawRows(); drawSuggestions();
+    $("#pe-name").focus();
   }
 
   // ---------- ④ 정리 실행 ----------
@@ -630,9 +784,26 @@
       return r.items;
     };
     F.items = await load();
-    F.cats = (await api("categories")).categories.filter((c) => c.keep);
+    const tree = await api("buckets");
+    // 분류 방법대로 실제로 만들어질 폴더(앨범) 목록
+    F.buckets = [];
+    tree.nav.forEach((n) => {
+      if (tree.dims.length === 1) { if (n.keep) F.buckets.push({ id: n.key, label: n.label, short: n.label, icon: n.icon, keep: n.keep, rest: n.key === "rest", group: "" }); }
+      else n.sub.forEach((s) => { if (s.keep) F.buckets.push({ id: n.key + "|" + s.key, label: `${n.label} · ${s.label}`, short: s.label, icon: s.icon, keep: s.keep, rest: n.key === "rest" || s.key === "rest", group: n.key }); });
+    });
+    const check = (x) => `<label title="${esc(x.label)}"><input type="checkbox" data-bucket="${esc(x.id)}" data-in="${esc(x.group)}" ${x.rest ? "" : "checked"}><span class="cc-label">${x.icon} ${esc(x.short)}</span><span class="n">${num(x.keep)}</span></label>`;
+    // 기준이 둘이면 첫째 기준(예: 기간)별로 묶어서 보여 준다
+    const checks = tree.dims.length === 1
+      ? `<div class="catchecks">${F.buckets.map(check).join("")}</div>`
+      : tree.nav.filter((n) => n.keep).map((n) => `<div class="cc-group">
+          <label class="cc-head"><input type="checkbox" data-group="${esc(n.key)}"><span class="cc-label">${n.icon} ${esc(n.label)}</span><span class="n">${num(n.keep)}</span></label>
+          <div class="catchecks">${F.buckets.filter((x) => x.group === n.key).map(check).join("")}</div>
+        </div>`).join("");
     const c = st.counts;
-    const keepTotal = F.cats.reduce((a, x) => a + x.keep, 0);
+    const keepTotal = F.buckets.reduce((a, x) => a + x.keep, 0);
+    const usesPeriod = tree.dims.includes("period");
+    const method = S.options.schemes[tree.scheme] + (usesPeriod ? ` · ${S.options.units[tree.unit]}` : "");
+    const place = isPhotos ? "앨범" : "폴더";
     const miniCard = (item) => `<div class="card delete" data-id="${item.id}" title="${esc(item.name)} — 누르면 남깁니다">
       <img loading="lazy" decoding="async" src="${thumb(item.id)}" alt=""><button class="zoom" data-zoom title="크게 보기" aria-label="크게 보기">⤢</button></div>`;
     const delResult = F.deleteResult;
@@ -657,10 +828,13 @@
       <section class="panel">
         <h2>🗂 분류 적용</h2>
         <p class="sub">${isPhotos
-          ? "남길 사진을 사진 앱의 <b>‘정리 · 분류이름’ 앨범</b>에 넣습니다. 사진 자체는 그대로이며, 앨범은 언제든 지울 수 있습니다."
-          : "남길 사진을 <b>분류 이름의 폴더</b>로 나눠 담습니다. (삭제 예정 사진은 제외)"}</p>
-        <div class="bigstat"><b>${num(keepTotal)}</b><span>장 · ${F.cats.length}개 분류</span></div>
-        <div class="catchecks">${F.cats.map((x) => `<label><input type="checkbox" data-catcheck="${x.id}" checked>${x.icon} ${esc(x.label)}<span class="n">${num(x.keep)}</span></label>`).join("")}</div>
+          ? "남길 사진을 사진 앱의 <b>‘정리 · 이름’ 앨범</b>에 넣습니다. 사진 자체는 그대로이며, 앨범은 언제든 지울 수 있습니다."
+          : "남길 사진을 아래 <b>이름의 폴더</b>로 나눠 담습니다. (삭제 예정 사진은 제외)"}</p>
+        <p class="method">분류 방법: <b>${esc(method)}</b> <button class="linkbtn" id="fin-method">바꾸기</button></p>
+        <div class="bigstat"><b id="fin-sel-n">${num(keepTotal)}</b><span>장 · <span id="fin-sel-b">${F.buckets.length}</span>개 ${place}</span></div>
+        ${F.buckets.length > 6 ? `<div class="checktools"><button class="linkbtn" data-checkall="1">모두 선택</button><button class="linkbtn" data-checkall="0">모두 해제</button></div>` : ""}
+        <div class="cc-scroll" id="fin-checks">${checks}</div>
+        ${F.buckets.some((x) => x.rest) ? `<p class="note" style="margin-top:8px">‘그 외 기간’은 직접 정한 기간에 들지 않는 사진입니다. 체크하면 그 사진들도 ‘그 외 기간’ ${place}에 모읍니다.</p>` : ""}
         ${isPhotos ? "" : `
         <div class="formrow"><label for="fin-dest">담을 위치</label>
           <div class="row"><input class="input" id="fin-dest" value="${esc(st.default_dest || "")}" spellcheck="false"><button class="btn" id="fin-pick">선택…</button></div></div>
@@ -736,25 +910,49 @@
     if (pick) pick.onclick = async () => {
       try { const r = await api("pick-folder", { prompt: "분류한 사진을 담을 폴더를 선택하세요" }); if (r.path) pane.querySelector("#fin-dest").value = r.path; } catch (e) { fail(e); }
     };
+    const checked = () => [...pane.querySelectorAll("[data-bucket]:checked")].map((n) => n.dataset.bucket);
+    const syncChecks = () => {
+      const ids = new Set(checked());
+      pane.querySelector("#fin-sel-n").textContent = num(F.buckets.filter((x) => ids.has(x.id)).reduce((a, x) => a + x.keep, 0));
+      pane.querySelector("#fin-sel-b").textContent = num(ids.size);
+      pane.querySelector("#fin-classify").disabled = !ids.size;
+      pane.querySelectorAll("[data-group]").forEach((g) => {
+        const kids = [...pane.querySelectorAll("[data-bucket]")].filter((n) => n.dataset.in === g.dataset.group);
+        const on = kids.filter((n) => n.checked).length;
+        g.checked = on > 0 && on === kids.length;
+        g.indeterminate = on > 0 && on < kids.length;
+      });
+    };
+    pane.querySelector("#fin-checks").onchange = (e) => {
+      const g = e.target.dataset.group;
+      if (g !== undefined) pane.querySelectorAll("[data-bucket]").forEach((n) => { if (n.dataset.in === g) n.checked = e.target.checked; });
+      syncChecks();
+    };
+    pane.querySelectorAll("[data-checkall]").forEach((b) => {
+      b.onclick = () => { pane.querySelectorAll("[data-bucket]").forEach((n) => { n.checked = b.dataset.checkall === "1"; }); syncChecks(); };
+    });
+    syncChecks();
+    pane.querySelector("#fin-method").onclick = () => switchTab("cls");
     pane.querySelector("#fin-classify").onclick = async (e) => {
-      const cats = [...pane.querySelectorAll("[data-catcheck]:checked")].map((n) => n.dataset.catcheck);
-      if (!cats.length) return toast("적용할 분류를 하나 이상 선택해 주세요.", true);
+      const buckets = checked();
+      if (!buckets.length) return toast("적용할 분류를 하나 이상 선택해 주세요.", true);
       const mode = isPhotos ? "album" : pane.querySelector('input[name="fin-mode"]:checked').value;
       const dest = isPhotos ? "" : pane.querySelector("#fin-dest").value.trim();
-      const count = F.cats.filter((x) => cats.includes(x.id)).reduce((a, x) => a + x.keep, 0);
+      const count = F.buckets.filter((x) => buckets.includes(x.id)).reduce((a, x) => a + x.keep, 0);
+      const names = F.buckets.filter((x) => buckets.includes(x.id)).slice(0, 3).map((x) => `‘${esc(x.label.replace(/ · /g, isPhotos ? " · " : "/"))}’`).join(", ") + (buckets.length > 3 ? ` 등 ${num(buckets.length)}개` : "");
       const ok = await dialog({
         title: isPhotos ? `사진 ${num(count)}장을 앨범에 넣을까요?` : `사진 ${num(count)}장을 ${mode === "copy" ? "복사" : "옮길"}까요?`,
         html: isPhotos
-          ? "<p>‘정리 · 분류이름’ 앨범을 만들고 사진을 넣습니다. 사진 자체는 바뀌지 않습니다.</p>"
-          : `<p><b>${esc(dest)}</b> 아래에 분류 이름의 폴더를 만들고 사진을 ${mode === "copy" ? "복사합니다." : "옮깁니다. ‘되돌리기’로 원래 자리로 돌릴 수 있습니다."}</p>`,
+          ? `<p>사진 앱에 ${names} 앨범(이름 앞에 ‘정리 · ’가 붙습니다)을 만들고 사진을 넣습니다. 사진 자체는 바뀌지 않습니다.</p>${buckets.length > 40 ? `<p><b>앨범이 ${num(buckets.length)}개</b> 만들어집니다. 너무 많다면 ‘기간 단위’를 더 크게(연도별) 바꾸는 것이 좋습니다.</p>` : ""}`
+          : `<p><b>${esc(dest)}</b> 아래에 ${names} 폴더를 만들고 사진을 ${mode === "copy" ? "복사합니다." : "옮깁니다. ‘되돌리기’로 원래 자리로 돌릴 수 있습니다."}</p>`,
         confirm: "적용",
       });
       if (!ok) return;
       const btn = pane.querySelector("#fin-classify");
       btn.disabled = true; btn.textContent = "적용하는 중…";
       try {
-        const r = await api("apply/classify", { cats, mode, dest });
-        const lines = r.by_category.map((x) => `<li>${esc(x.label)} — ${num(x.count)}장</li>`).join("");
+        const r = await api("apply/classify", { buckets, scheme: tree.scheme, mode, dest });
+        const lines = r.by_category.slice(0, 12).map((x) => `<li>${esc(x.label)} — ${num(x.count)}장</li>`).join("") + (r.by_category.length > 12 ? `<li>… 외 ${num(r.by_category.length - 12)}개</li>` : "");
         let html = `<b>${num(r.total)}장</b>을 ${isPhotos ? "앨범에 넣었습니다." : (mode === "copy" ? "복사했습니다." : "옮겼습니다.")} ${isPhotos ? "" : esc(r.dest)}<ul>${lines}</ul>`;
         if (r.failed_count) html += `<p>${num(r.failed_count)}건 실패: ${esc(r.failed.slice(0, 3).map((f) => `${f.name} (${f.reason})`).join(", "))}</p>`;
         F.classifyResult = { html, failed_count: r.failed_count };

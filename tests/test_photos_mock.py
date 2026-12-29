@@ -304,6 +304,26 @@ def test_photos_albums(world):
     assert [a.title for a in world.albums].count("정리 · 스크린샷") == 1
 
 
+def test_photos_period_albums(world):
+    from gallery_cleaner import actions, periods
+
+    source, library = open_and_scan()
+    library.set_classify(scheme="period", unit="year")
+    plan = actions.classify_plan(library)
+    result = actions.apply_classify_photos(library, source, list(plan))
+    assert result["total"] == 5 and result["failed_count"] == 0      # 흐린 사진 1장은 삭제 예정이라 제외
+    assert {a.title: len(a.assets) for a in world.albums} == {"정리 · 2023년": 5}
+
+    first, last = periods.to_date(1_700_000_000.0), periods.to_date(1_700_009_500.0)
+    library.set_classify(scheme="period_content", unit="year", custom=[
+        {"name": "가을 소풍", "start": first.isoformat(), "end": last.isoformat()}])
+    plan = actions.classify_plan(library)
+    result = actions.apply_classify_photos(library, source, [b for b in plan if b.endswith("|screenshot") or b.endswith("|selfie")])
+    assert result["total"] == 2
+    titles = {a.title: len(a.assets) for a in world.albums}
+    assert titles["정리 · 가을 소풍 · 스크린샷"] == 1 and titles["정리 · 가을 소풍 · 셀카"] == 1 and len(titles) == 3
+
+
 def test_photos_permission_denied(world, monkeypatch):
     from gallery_cleaner.sources.base import SourceError
     from gallery_cleaner.sources.photos import PhotosSource

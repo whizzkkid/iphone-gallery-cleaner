@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, actions, categories, clipmodel, grouping, imaging, paths, quality
+from . import __version__, actions, categories, clipmodel, grouping, imaging, paths, periods, quality
 from .library import Library, sort_key_time
 from .scanner import Scanner
 from .sources.base import Source, SourceError
@@ -132,6 +132,7 @@ class App:
             out["source"]["can_reveal"] = bool(self.source.can_reveal) and sys.platform == "darwin"
             out["counts"] = library.counts()
             out["settings"] = {"bad_level": library.bad_level, "sim_level": library.sim_level}
+            out["classify"] = library.scheme.settings()
             out["default_dest"] = actions.default_destination(self.source)
             out["can_undo"] = actions.can_undo(library)
         return out
@@ -217,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(result if result is not None else {"ok": True})
         except ApiError as exc:
             self._json({"error": str(exc)}, exc.status)
-        except SourceError as exc:
+        except (SourceError, periods.PeriodError) as exc:
             self._json({"error": str(exc)}, 400)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -315,7 +316,19 @@ class Handler(BaseHTTPRequestHandler):
             "reasons": quality.REASONS,
             "bad_levels": quality.LEVEL_LABELS,
             "sim_levels": grouping.LEVEL_LABELS,
+            "schemes": periods.SCHEME_LABELS,
+            "units": periods.UNIT_LABELS,
         }
+
+    def api_post_classify(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """분류 방법(내용별/기간별), 기간 단위, 직접 정한 기간을 바꾼다."""
+        _, library = self.app.need()
+        library.set_classify(body.get("scheme"), body.get("unit"), body.get("custom"))
+        return self.app.status()
+
+    def api_get_periods(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        _, library = self.app.need()
+        return library.period_overview()
 
     # ---------- API: 목록 ----------
     def api_get_bad(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
@@ -349,20 +362,17 @@ class Handler(BaseHTTPRequestHandler):
             page, offset, total = _page(groups, query, 30)
             return {"groups": [library.group_json(g) for g in page], "offset": offset, "total": total}
 
-    def api_get_categories(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+    def api_get_buckets(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
-        counts = library.category_counts()
-        keep = library.category_counts(keep_only=True)
-        return {"categories": [dict(c, count=counts.get(c["id"], 0), keep=keep.get(c["id"], 0)) for c in categories.all_categories()]}
+        return library.bucket_tree()
 
     def api_get_items(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
-        cat = query.get("cat", [""])[0]
+        k0 = query.get("k0", [""])[0]
+        k1 = query.get("k1", [""])[0]
         state = query.get("state", [""])[0]
         with library.lock:
-            items = library.alive()
-            if cat:
-                items = [it for it in items if library.category(it) == cat]
+            items = library.items_in(k0, k1) if (k0 or k1) else library.alive()
             if state:
                 items = [it for it in items if library.effective(it) == state]
             items.sort(key=sort_key_time)
@@ -403,9 +413,17 @@ class Handler(BaseHTTPRequestHandler):
         _, library = self.app.need()
         return {"resolved": library.resolve_all_groups(), "counts": library.counts()}
 
-    def api_post_category(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    def api_post_assign(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """선택한 사진을 다른 분류(내용) 또는 다른 기간으로 직접 옮긴다. key 가 비면 자동 분류로 되돌린다."""
         _, library = self.app.need()
-        library.set_category(body.get("ids") or [], body.get("cat"))
+        ids = body.get("ids") or []
+        key = str(body.get("key") or "")
+        if body.get("dim") == "period":
+            library.set_period(ids, key or None)
+        else:
+            if key and key not in categories.valid_ids():
+                raise ApiError("없는 분류입니다.")
+            library.set_category(ids, key or None)
         return {"counts": library.counts()}
 
     # ---------- API: 실행 ----------
@@ -436,12 +454,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_post_apply_classify(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
-        cats = body.get("cats") or None
+        buckets = [str(b) for b in (body.get("buckets") or [])]
+        if not buckets:
+            raise ApiError("적용할 분류를 하나 이상 선택해 주세요.")
+        if body.get("scheme") not in (None, library.scheme.mode):
+            raise ApiError("분류 방법이 화면과 다릅니다. 목록을 새로 고친 뒤 다시 확인해 주세요.", 409)
         if source.kind == "photos":
-            result = self._exclusive("분류", lambda: actions.apply_classify_photos(library, source, cats))
+            result = self._exclusive("분류", lambda: actions.apply_classify_photos(library, source, buckets))
         else:
             mode = "copy" if body.get("mode") == "copy" else "move"
-            result = self._exclusive("분류", lambda: actions.apply_classify_folder(library, source, str(body.get("dest") or ""), cats, mode))
+            result = self._exclusive("분류", lambda: actions.apply_classify_folder(library, source, str(body.get("dest") or ""), buckets, mode))
         result["counts"] = library.counts()
         return result
 
