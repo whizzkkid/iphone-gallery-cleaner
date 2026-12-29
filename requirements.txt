@@ -1,0 +1,8 @@
+numpy>=1.23
+Pillow>=10.0
+pillow-heif>=0.16
+onnxruntime>=1.16
+Send2Trash>=1.8.2
+certifi
+pyobjc-framework-Cocoa>=9.0; sys_platform == "darwin"
+pyobjc-framework-Photos>=9.0; sys_platform == "darwin"
