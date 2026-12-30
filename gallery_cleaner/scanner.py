@@ -142,11 +142,32 @@ class Scanner:
                     touched.append(item)
             library.store.save(touched)
 
+    def _note_problems(self, source: Source, done: int, failed: int, lowres: int) -> None:
+        """사진 앱 보관함에서 많이 실패했거나 작은 미리보기만 얻었으면 화면에 알린다."""
+        if source.kind != "photos":
+            return
+        notes: List[str] = []
+        if failed >= 20 and failed * 2 >= done:
+            notes.append(
+                "사진 %d장 중 %d장을 사진 앱에서 불러오지 못했습니다. "
+                "터미널에서 ./run.sh doctor 를 실행하면 원인을 확인할 수 있습니다." % (done, failed)
+            )
+        if lowres:
+            notes.append(
+                "%d장은 큰 이미지를 받지 못해 작은 미리보기로 분석했습니다. 이 사진들은 흐림 판정에서 빠집니다." % lowres
+            )
+            if lowres >= 20 and lowres * 2 >= done and len(notes) == 1:
+                notes.append("대부분이 그렇다면 터미널에서 ./run.sh doctor 를 실행해 원인을 확인해 주세요.")
+        if notes:
+            self._set(warning=" ".join(([self.warning] if self.warning else []) + notes))
+
     def _analyze_one(self, library: Library, source: Source, item: Item, want_vector: bool) -> Dict[str, Any]:
         image, info = source.open_image(item.key, quality.ANALYSIS_SIDE)
         thumb = imaging.fit(image, THUMB_SIDE)
         thumb.save(str(library.thumb_path(item.id)), "JPEG", quality=76)
         out: Dict[str, Any] = {"info": info, "q": quality.measure(image), "dhash": phash.to_hex(phash.dhash(thumb))}
+        if info.get("lowres"):
+            out["q"]["lowres"] = 1
         if want_vector:
             out["pre"] = clipmodel.preprocess(image)
         return out
@@ -210,7 +231,7 @@ class Scanner:
                 library.store.save(dirty)
                 dirty.clear()
 
-        done = failed = 0
+        done = failed = lowres = 0
         with ThreadPoolExecutor(max_workers=max(1, source.workers), thread_name_prefix="analyze") as pool:
             queue = iter(todo)
             running: Dict[Any, Item] = {}
@@ -231,6 +252,8 @@ class Scanner:
                     try:
                         result = future.result()
                         self._apply(source, item, result)
+                        if result["q"].get("lowres"):
+                            lowres += 1
                         if "pre" in result:
                             pending_vectors.append((item, result["pre"]))
                     except Exception as exc:
@@ -248,6 +271,7 @@ class Scanner:
                     break
         flush_vectors()
         flush_dirty()
+        self._note_problems(source, done, failed, lowres)
 
         self._set(phase="group")
         with library.lock:

@@ -301,7 +301,9 @@
       const r = await api("errors");
       await dialog({
         title: `읽지 못한 파일 ${num(r.total)}개`,
-        html: `<p>손상되었거나 지원하지 않는 형식의 파일입니다. 이 파일들은 건드리지 않습니다.</p><div class="list">${r.items.map((i) => `<div><b>${esc(i.name)}</b> — ${esc(i.reason)}</div>`).join("")}</div>`,
+        html: `<p>${(S.status.source || {}).kind === "photos"
+          ? "사진 앱에서 불러오지 못한 사진입니다. 이 사진들은 건드리지 않습니다. 대부분이 여기에 있다면 터미널에서 <code>./run.sh doctor</code> 를 실행해 원인을 확인해 주세요."
+          : "손상되었거나 지원하지 않는 형식의 파일입니다. 이 파일들은 건드리지 않습니다."}</p><div class="list">${r.items.map((i) => `<div><b>${esc(i.name)}</b> — ${esc(i.reason)}</div>`).join("")}</div>`,
         confirm: "닫기", cancel: false,
       });
     } catch (e) { fail(e); }

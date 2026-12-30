@@ -109,7 +109,8 @@ def bad_reasons(q: Dict[str, Any], level: str = "normal", category: str = "", is
         return ["bright"]
     if q.get("std", 0.2) < t["flat_std"]:
         return ["flat"]
-    if q.get("scale", ANALYSIS_SIDE) >= _MIN_SIDE_FOR_BLUR:
+    # 작은 미리보기만 얻은 사진(lowres)은 선명한지 알 수 없으므로 흐림 판정을 하지 않는다
+    if q.get("scale", ANALYSIS_SIDE) >= _MIN_SIDE_FOR_BLUR and not q.get("lowres"):
         if q.get("sharp", 1e9) < t["sharp"] and q.get("edge", 1.0) < t["edge"]:
             return ["blur"]
     return []

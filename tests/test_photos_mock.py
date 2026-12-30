@@ -6,6 +6,8 @@
 """
 import io
 import sys
+import threading
+import time
 import types
 from contextlib import contextmanager
 
@@ -78,10 +80,24 @@ class World:
         self.status = 0          # 0 = 아직 묻지 않음
         self.allow_delete = True
         self.deleted = []
+        # 사진 앱이 이미지 요청에 어떻게 답할지 (ok / small / nil / cloud / error / silent)
+        self.image = "ok"        # 크기를 맞춘 이미지, 동기 요청
+        self.data = "ok"         # 원본 파일 데이터 (ok / nil / cloud)
+        self.async_ = "ok"       # 크기를 맞춘 이미지, 비동기 요청 (주 스레드 실행 루프로 답이 온다)
+        self.thumb = "small"     # 이 맥에 있는 작은 미리보기
+        self.small_side = 600
+        self.requests = []       # 어떤 요청이 왔는지 순서대로
+        self.main_queue = []     # 주 스레드 실행 루프가 처리할 일
+        self.pumps = 0
+        self.ports = 0
+        self.cancelled = 0
 
 
 def install_fakes(monkeypatch, world):
     class Options:
+        def __init__(self):
+            self.values = {}
+
         @classmethod
         def alloc(cls):
             return cls()
@@ -91,7 +107,7 @@ def install_fakes(monkeypatch, world):
 
         def __getattr__(self, name):
             if name.startswith("set"):
-                return lambda value: None
+                return lambda value: self.values.__setitem__(name, value)
             raise AttributeError(name)
 
     class PHPhotoLibrary:
@@ -177,9 +193,57 @@ def install_fakes(monkeypatch, world):
             self.image.save(buf, "TIFF")
             return buf.getvalue()
 
+    class FakeError:
+        def domain(self):
+            return "PHPhotosErrorDomain"
+
+        def code(self):
+            return 3164
+
+        def localizedDescription(self):
+            return "network access required"
+
+    def reply(kind, asset, size):
+        if kind == "ok":
+            return NSImage(asset.image, size), {}
+        if kind == "small":
+            return NSImage(asset.image, (world.small_side, world.small_side)), {"PHImageResultIsDegradedKey": 1}
+        if kind == "cloud":
+            return None, {"PHImageResultIsInCloudKey": 1}
+        if kind == "error":
+            return None, {"PHImageErrorKey": FakeError()}
+        if kind == "nil":
+            return None, {}
+        return None  # silent: 아무 답도 하지 않는다
+
     class Manager:
         def requestImageForAsset_targetSize_contentMode_options_resultHandler_(self, asset, size, mode, options, handler):
-            handler(NSImage(asset.image, size), {})
+            sync = bool(options.values.get("setSynchronous_"))
+            fast = options.values.get("setDeliveryMode_") == 2
+            way = "thumb" if fast else ("image" if sync else "async")
+            world.requests.append(way)
+            answer = reply({"thumb": world.thumb, "image": world.image, "async": world.async_}[way], asset, size)
+            if answer is None:
+                return 7
+            if sync:
+                handler(*answer)
+            else:  # 비동기 요청의 답은 주 스레드 실행 루프로 온다
+                world.main_queue.append(lambda: handler(*answer))
+            return 7
+
+        def requestImageDataAndOrientationForAsset_options_resultHandler_(self, asset, options, handler):
+            world.requests.append("data")
+            if world.data == "ok":
+                buf = io.BytesIO()
+                asset.image.save(buf, "JPEG", quality=95)
+                handler(buf.getvalue(), "public.jpeg", 1, {})
+            elif world.data == "cloud":
+                handler(None, None, 0, {"PHImageResultIsInCloudKey": 1})
+            else:
+                handler(None, None, 0, {})
+
+        def cancelImageRequest_(self, request):
+            world.cancelled += 1
 
     class PHImageManager:
         @staticmethod
@@ -210,6 +274,22 @@ def install_fakes(monkeypatch, world):
     foundation = types.ModuleType("Foundation")
     foundation.NSSortDescriptor = types.SimpleNamespace(sortDescriptorWithKey_ascending_=lambda key, asc: (key, asc))
     foundation.NSMakeSize = lambda w, h: (w, h)
+
+    class RunLoop:
+        def runMode_beforeDate_(self, mode, date):
+            world.pumps += 1
+            while world.main_queue:
+                world.main_queue.pop(0)()
+            time.sleep(0.002)
+            return True
+
+        def addPort_forMode_(self, port, mode):
+            world.ports += 1
+
+    foundation.NSRunLoop = types.SimpleNamespace(currentRunLoop=lambda: RunLoop())
+    foundation.NSDate = types.SimpleNamespace(dateWithTimeIntervalSinceNow_=lambda seconds: seconds)
+    foundation.NSDefaultRunLoopMode = "kCFRunLoopDefaultMode"
+    foundation.NSMachPort = types.SimpleNamespace(port=lambda: object())
 
     objc = types.ModuleType("objc")
 
@@ -331,3 +411,250 @@ def test_photos_permission_denied(world, monkeypatch):
     world.status = 2                                           # 거부됨
     with pytest.raises(SourceError):
         PhotosSource()
+
+
+# ---------- 사진 불러오기: 한 방법이 안 되면 다음 방법으로 ----------
+
+@contextmanager
+def fake_main_loop(world, monkeypatch):
+    """주 스레드가 실행 루프를 돌고 있는 것처럼 꾸민다 (다른 스레드가 대신 일을 처리)."""
+    from gallery_cleaner import mainloop
+
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            while world.main_queue:
+                world.main_queue.pop(0)()
+            time.sleep(0.002)
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+    mainloop._running.set()
+    try:
+        yield
+    finally:
+        mainloop._running.clear()
+        stop.set()
+        thread.join(2)
+
+
+def test_photos_uses_original_data_when_sized_image_fails(world):
+    """맥에서 실제로 겪은 상황: 크기를 맞춘 이미지 요청이 오류도 없이 빈 응답으로 돌아온다."""
+    world.image = "nil"
+    source, library = open_and_scan()
+    items = library.alive()
+    assert len(items) == 6 and not [it for it in items if it.err]
+    assert source._prefer == "data"
+    # 실패한 뒤로는 통하는 방법부터 쓴다 (동시에 읽는 스레드 수만큼은 처음에 한 번씩 시도한다)
+    assert 1 <= world.requests.count("image") <= source.workers and world.requests.count("data") == 6
+    by_key = {it.key: it for it in items}
+    assert library.reasons(by_key["BBBB-2/L0/001"]) == ("blur",)   # 원본으로 분석했으니 흐림 판정도 그대로
+    assert not by_key["AAAA-1/L0/001"].q.get("lowres")
+
+
+def test_photos_downloads_from_icloud_through_main_loop(world, monkeypatch):
+    world.image = world.data = "cloud"                         # 이 맥에는 작은 미리보기뿐
+    with fake_main_loop(world, monkeypatch):
+        source, library = open_and_scan()
+    items = library.alive()
+    assert len(items) == 6 and not [it for it in items if it.err]
+    assert source._prefer == "async" and "thumb" not in world.requests
+    assert not any(it.q.get("lowres") for it in items)
+
+
+def test_photos_small_preview_only(world):
+    """큰 이미지를 얻을 길이 없으면 작은 미리보기로 분석하되, 흐림 판정은 하지 않는다."""
+    world.image = world.data = "cloud"
+    from gallery_cleaner.scanner import Scanner
+    from gallery_cleaner.sources.photos import PhotosSource
+    from gallery_cleaner import paths
+    from gallery_cleaner.library import Library
+
+    source = PhotosSource()
+    library = Library(paths.source_dir(source.id))
+    scanner = Scanner()
+    scanner.start(library, source, use_ai=False)
+    scanner.join(120)
+    snap = scanner.snapshot()
+    assert snap["state"] == "done" and snap["failed"] == 0
+    assert "작은 미리보기" in snap["warning"] and "6장" in snap["warning"]
+    by_key = {it.key: it for it in library.alive()}
+    blurred = by_key["BBBB-2/L0/001"]
+    assert blurred.q["lowres"] == 1 and blurred.q["scale"] == 600
+    assert library.reasons(blurred) == ()                      # 600픽셀 미리보기로는 흐린지 알 수 없다
+    assert "async" not in world.requests                       # 실행 루프가 없으면 비동기 요청은 하지 않는다
+    assert all(it.q.get("lowres") == 1 for it in by_key.values())
+
+
+def test_photos_reports_why_nothing_worked(world):
+    from gallery_cleaner.scanner import Scanner
+    from gallery_cleaner.sources.base import SourceError
+    from gallery_cleaner.sources.photos import PhotosSource
+
+    world.image, world.data, world.async_, world.thumb = "cloud", "cloud", "silent", "nil"
+    source = PhotosSource()
+    source.list()
+    import gallery_cleaner.sources.photos as photos
+    old = photos.ASYNC_TIMEOUT
+    photos.ASYNC_TIMEOUT = 0.05
+    try:
+        with pytest.raises(SourceError) as failure:
+            source.open_image("AAAA-1/L0/001", 1024)           # 주 스레드에서 부르면 실행 루프를 직접 돌리며 기다린다
+    finally:
+        photos.ASYNC_TIMEOUT = old
+    message = str(failure.value)
+    assert "iCloud에만 있는 사진" in message and "시간 초과" in message and "빈 응답" in message
+    assert world.requests == ["image", "data", "async", "thumb"] and world.cancelled == 1 and world.pumps > 0
+    assert len(message) < 300
+
+    world.image, world.data, world.thumb = "error", "nil", "nil"
+    world.async_ = "nil"
+    with pytest.raises(SourceError) as failure:
+        source.open_image("AAAA-1/L0/001", 1024)
+    assert "PHPhotosErrorDomain 3164" in str(failure.value) and "오류를 돌려주었습니다" in str(failure.value)
+
+    world.image = world.async_ = world.thumb = "silent"
+    world.data = "nil"
+    photos.ASYNC_TIMEOUT = 0.05
+    try:
+        with pytest.raises(SourceError) as failure:
+            source.open_image("AAAA-1/L0/001", 1024)
+    finally:
+        photos.ASYNC_TIMEOUT = old
+    assert "응답 없음" in str(failure.value)
+
+    scanner = Scanner()
+    scanner._note_problems(source, 40, 30, 0)
+    assert "40장 중 30장" in scanner.snapshot()["warning"] and "./run.sh doctor" in scanner.snapshot()["warning"]
+    quiet = Scanner()
+    quiet._note_problems(source, 40, 3, 0)
+    assert quiet.snapshot()["warning"] == ""
+
+
+def test_photos_stops_waiting_for_icloud_after_repeated_timeouts(world, monkeypatch):
+    import gallery_cleaner.sources.photos as photos
+    from gallery_cleaner.sources.base import SourceError
+
+    world.image = world.data = "cloud"
+    world.async_, world.thumb = "silent", "nil"
+    monkeypatch.setattr(photos, "ASYNC_TIMEOUT", 0.03)
+    source = photos.PhotosSource()
+    source.list()
+    for _ in range(photos._ASYNC_GIVE_UP + 2):
+        with pytest.raises(SourceError):
+            source.open_image("AAAA-1/L0/001", 1024)
+    assert world.requests.count("async") == photos._ASYNC_GIVE_UP and source._async_off
+    assert world.cancelled == photos._ASYNC_GIVE_UP
+
+
+def test_photos_diagnose_and_doctor_check(world, capsys):
+    from gallery_cleaner.__main__ import _check_photo_loading
+    from gallery_cleaner.sources.photos import PhotosSource
+
+    world.image = "nil"
+    source = PhotosSource()
+    entries = source.list()
+    rows = source.diagnose("AAAA-1/L0/001")
+    assert [(r["way"], r["ok"]) for r in rows] == [("image", False), ("data", True), ("async", True), ("thumb", True)]
+    assert rows[0]["note"] == "빈 응답" and rows[1]["size"] == (1024, 768)
+
+    assert _check_photo_loading(source, entries) is True
+    out = capsys.readouterr().out
+    assert "[실패] 크기를 맞춘 이미지" in out and "[OK]   이 맥에 있는 원본 파일" in out
+    assert "요약: 크기를 맞춘 이미지 0/5, 이 맥에 있는 원본 파일 5/5" in out and "모두 불러왔습니다" in out
+
+    world.data, world.async_, world.thumb = "nil", "nil", "nil"
+    assert _check_photo_loading(source, entries) is False
+    out = capsys.readouterr().out
+    assert "불러오지 못했습니다" in out and "출력 전체를 알려 주시면" in out
+
+    # doctor 는 앱과 같은 조건(다른 스레드에서 읽고, 주 스레드는 실행 루프)으로 점검한다
+    from gallery_cleaner import mainloop
+    from gallery_cleaner.__main__ import _like_the_app
+
+    world.image = world.data = "cloud"
+    world.async_, world.thumb = "ok", "small"
+    seen = {}
+
+    def work():
+        seen["thread"] = threading.current_thread()
+        seen["loop"] = mainloop.is_running()
+        return [(r["way"], r["ok"]) for r in source.diagnose("AAAA-1/L0/001")]
+
+    assert _like_the_app(work) == [("image", False), ("data", False), ("async", True), ("thumb", True)]
+    assert seen["thread"] is not threading.main_thread() and seen["loop"] and not mainloop.is_running()
+    with pytest.raises(ZeroDivisionError):
+        _like_the_app(lambda: 1 / 0)
+
+
+# ---------- 주 스레드 실행 루프 ----------
+
+def test_main_loop_runs_until_interrupted(world, monkeypatch):
+    from gallery_cleaner import mainloop
+
+    assert mainloop.available() and not mainloop.is_running()
+    seen = []
+
+    def stop_after_three():
+        seen.append(mainloop.is_running())
+        if len(seen) == 3:
+            raise KeyboardInterrupt
+        world.main_queue.append(stop_after_three)
+
+    world.main_queue.append(stop_after_three)
+    with pytest.raises(KeyboardInterrupt):
+        mainloop.run()
+    assert seen == [True, True, True] and not mainloop.is_running() and world.ports == 1
+
+    done = threading.Event()
+    world.main_queue.append(done.set)
+    assert mainloop.wait(done, 2.0) is True                   # 주 스레드에서는 실행 루프를 돌리며 기다린다
+    assert mainloop.wait(threading.Event(), 0.05) is False
+
+    result = []
+    worker = threading.Thread(target=lambda: result.append((mainloop.can_wait(), mainloop.wait(threading.Event(), 5.0))))
+    worker.start()
+    worker.join(2)
+    assert result == [(False, False)]                          # 실행 루프가 없으면 다른 스레드는 기다리지 않는다
+
+
+def test_serve_moves_http_server_off_the_main_thread(world, monkeypatch, capsys):
+    from gallery_cleaner import mainloop
+    from gallery_cleaner.__main__ import _serve
+
+    class FakeServer:
+        def __init__(self):
+            self.stop = threading.Event()
+            self.thread = None
+            self.calls = []
+
+        def serve_forever(self):
+            self.thread = threading.current_thread()
+            self.stop.wait(5)
+
+        def shutdown(self):
+            self.calls.append("shutdown")
+            self.stop.set()
+
+        def server_close(self):
+            self.calls.append("close")
+
+    server = FakeServer()
+
+    def interrupt():
+        if server.thread is None:                              # 서버 스레드가 뜰 때까지 기다린다
+            world.main_queue.append(interrupt)
+            return
+        raise KeyboardInterrupt
+
+    world.main_queue.append(interrupt)
+    _serve(server)
+    assert server.thread is not None and server.thread is not threading.main_thread()
+    assert server.calls == ["shutdown", "close"] and "종료합니다" in capsys.readouterr().out
+
+    monkeypatch.setattr(mainloop, "available", lambda: False)   # macOS가 아니면 예전처럼 주 스레드에서 서버를 돈다
+    plain = FakeServer()
+    plain.stop.set()
+    _serve(plain)
+    assert plain.thread is threading.main_thread() and plain.calls == ["close"]
