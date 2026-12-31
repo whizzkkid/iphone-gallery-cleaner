@@ -6,3 +6,5 @@ Send2Trash>=1.8.2
 certifi
 pyobjc-framework-Cocoa>=9.0; sys_platform == "darwin"
 pyobjc-framework-Photos>=9.0; sys_platform == "darwin"
+# iCloud 계정 로그인 (맥의 사진 앱 없이 iCloud 사진 정리). 파이썬 3.10 이상에서만 설치된다.
+pyicloud>=2026.12.6; python_version >= "3.10"

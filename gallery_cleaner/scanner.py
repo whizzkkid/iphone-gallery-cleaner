@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import categories, clipmodel, imaging, phash, quality
 from .library import ANALYSIS_VERSION, Library
-from .sources.base import Source
+from .sources.base import Source, SourceStopped
 from .store import Item
 
 THUMB_SIDE = 400
@@ -286,10 +286,15 @@ class Scanner:
                 item.burst = entry.burst
                 item.sidecars = list(entry.sidecars)
                 touched.append(item)
-            for item in library.items.values():
-                if item.key not in seen and not item.gone:
-                    item.gone = True
-                    touched.append(item)
+            if getattr(source, "partial", False):
+                note = "사진 목록을 끝까지 받지 못했습니다(%s장 중 %s장). 잠시 뒤 ‘연도 선택 · 다시 스캔’을 누르면 나머지를 다시 읽습니다." % (
+                    getattr(source, "expected", "?"), getattr(source, "seen", "?"))
+                self._set(warning=(self.warning + " " if self.warning else "") + note)
+            else:
+                for item in library.items.values():
+                    if item.key not in seen and not item.gone:
+                        item.gone = True
+                        touched.append(item)
             library.store.save(touched)
 
     def _note_problems(self, source: Source, done: int, failed: int, lowres: int) -> None:
@@ -334,7 +339,7 @@ class Scanner:
             item.taken = float(info["taken"])
         item.camera = info.get("camera") or item.camera
         item.lens = info.get("lens") or item.lens
-        if source.kind == "folder":
+        if source.kind != "photos":  # 사진 앱은 스크린샷·셀카를 직접 알려 준다. 나머지는 파일 정보로 추정한다.
             item.screenshot = categories.looks_like_screenshot(item.name, info.get("format", ""), item.camera, info.get("comment", ""), item.width, item.height)
             item.selfie = categories.looks_like_selfie(item.lens)
         item.q = result["q"]
@@ -379,6 +384,7 @@ class Scanner:
                 dirty.clear()
 
         done = failed = lowres = 0
+        stopped = ""  # 더 진행할 수 없게 된 이유 (예: 로그인이 만료됨)
         with ThreadPoolExecutor(max_workers=max(1, source.workers), thread_name_prefix="analyze") as pool:
             queue = iter(todo)
             running: Dict[Any, Item] = {}
@@ -403,6 +409,10 @@ class Scanner:
                             lowres += 1
                         if "pre" in result:
                             pending_vectors.append((item, result["pre"]))
+                    except SourceStopped as exc:
+                        stopped = stopped or str(exc)
+                        self._cancel = True  # 남은 사진은 그대로 두고 멈춘다 (다음에 이어서 한다)
+                        continue
                     except Exception as exc:
                         item.err = _friendly_error(exc)
                         item.ver = ANALYSIS_VERSION
@@ -419,9 +429,6 @@ class Scanner:
         flush_vectors()
         flush_dirty()
         self._note_problems(source, done, failed, lowres)
-        if done >= _MIN_FOR_SPEED and failed * 2 < done:
-            # 이번에 실제로 걸린 시간을 적어 두면 다음 예상 시간이 정확해진다
-            library.set_speed(encoder is not None, (time.time() - self._analyze_started) / done)
 
         self._set(phase="group")
         with library.lock:
@@ -432,7 +439,12 @@ class Scanner:
                 library.update_duplicates(embedded)
             library.invalidate()
             library.regroup()
-        if self._cancel:
+        if done >= _MIN_FOR_SPEED and failed * 2 < done and not stopped:
+            # 이번에 실제로 걸린 시간(묶기까지)을 적어 두면 다음 예상 시간이 정확해진다
+            library.set_speed(encoder is not None, (time.time() - self._analyze_started) / done)
+        if stopped:
+            self._set(warning=(self.warning + " " if self.warning else "") + "스캔을 멈췄습니다: " + stopped)
+        elif self._cancel:
             self._set(warning=(self.warning + " " if self.warning else "") + "스캔을 중간에 멈췄습니다. 다시 스캔하면 이어서 진행합니다.")
         elif wanted is not None and not todo:
             self._set(info="고른 연도에는 새로 살펴볼 사진이 없습니다.")

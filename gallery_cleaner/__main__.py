@@ -35,6 +35,11 @@ def doctor() -> int:
     from . import clipmodel
 
     print("- AI 모델:", "준비됨" if clipmodel.is_downloaded() else "아직 없음 (처음 스캔할 때 약 335MB를 내려받습니다)")
+    from .sources import icloud
+
+    usable, why = icloud.available()
+    saved = icloud.remembered()
+    print("- iCloud 계정 로그인:", ("쓸 수 있음" + (" (저장된 로그인: %s)" % icloud.mask(saved) if saved else "")) if usable else "쓸 수 없음 → " + why)
     if clipmodel.is_downloaded():
         try:
             clipmodel.ClipEncoder()

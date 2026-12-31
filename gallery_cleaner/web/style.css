@@ -87,6 +87,14 @@ input.input:focus, select.select:focus, .btn:focus-visible { outline: 2px solid 
 .choice h2 { font-size: 18px; display: flex; align-items: center; gap: 8px; }
 .choice p { color: var(--muted); font-size: 14px; }
 .choice .grow { flex: 1; }
+.choice.wide { grid-column: 1 / -1; flex-direction: row; gap: 24px; align-items: flex-start; }
+.choice.wide .wide-text { flex: 1.3; display: flex; flex-direction: column; gap: 10px; }
+.choice.wide .wide-form { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 240px; }
+.wide-form .or { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; margin: 4px 0; }
+.wide-form .or::before, .wide-form .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.wide-form .linkbtn { align-self: center; font-size: 13px; }
+@media (max-width: 760px) { .choice.wide { flex-direction: column; } .choice.wide .wide-form { width: 100%; } }
+.input.code { font-size: 26px; letter-spacing: .3em; text-align: center; height: 56px; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
 .choice .row { display: flex; gap: 8px; }
 .choice label.opt { display: flex; gap: 8px; align-items: center; font-size: 14px; color: var(--muted); }
 .note { font-size: 13px; color: var(--muted); }

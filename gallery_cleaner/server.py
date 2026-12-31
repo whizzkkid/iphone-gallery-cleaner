@@ -42,6 +42,8 @@ class App:
         self.library: Optional[Library] = None
         self.scanner = Scanner()
         self.busy = ""          # 삭제/분류 실행 중이면 그 이름
+        self.progress: Optional[Dict[str, int]] = None   # 그 작업의 진행 (iCloud처럼 한 장씩 처리할 때)
+        self.icloud_login: Any = None   # 확인 코드를 기다리는 iCloud 로그인 (비밀번호 입력 ~ 코드 입력 사이)
         self.use_ai = True
         self.port = 0
 
@@ -59,13 +61,29 @@ class App:
             source = PhotosSource()
         else:
             raise ApiError("알 수 없는 소스입니다.")
+        self._install(source)
+        self._remember(kind, path, recursive)
+
+    def _install(self, source: Source) -> None:
         with self.lock:
             if self.library is not None:
                 self.library.close()
             self.source = source
+            source.progress = self._progress
             self.library = Library(paths.source_dir(source.id))
             self.scanner = Scanner()
-        self._remember(kind, path, recursive)
+
+    def _progress(self, done: int, total: int) -> None:
+        self.progress = {"done": int(done), "total": int(total)}
+
+    def open_icloud(self, login: Any) -> None:
+        """로그인이 끝난 iCloud 계정의 사진을 연다."""
+        from .sources.icloud import ICloudSource
+
+        if self.scanner.running():
+            raise ApiError("스캔이 진행 중입니다. 끝난 뒤에 바꿀 수 있습니다.")
+        self.icloud_login = None
+        self._install(ICloudSource(login))
 
     def close_source(self) -> None:
         if self.scanner.running():
@@ -112,11 +130,17 @@ class App:
             from .sources import photos
 
             photos_ok, photos_note = photos.available()
+        from .sources import icloud
+
+        icloud_ok, icloud_note = icloud.available()
+        saved = icloud.remembered() if icloud_ok else ""
         out: Dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
             "photos_available": photos_ok,
             "photos_note": photos_note,
+            # 저장해 둔 로그인이 있으면 가린 Apple ID 만 보여 준다
+            "icloud": {"available": icloud_ok, "note": icloud_note, "saved": icloud.mask(saved) if saved else ""},
             "heif": imaging.HEIF_OK,
             "model_ready": clipmodel.is_downloaded(),
             "use_ai": self.use_ai,
@@ -124,6 +148,7 @@ class App:
             "scan": self.scanner.snapshot(),
             "plan": None,
             "busy": self.busy,
+            "progress": self.progress if self.busy else None,
             "recent": self.recent(),
             "home": str(Path.home()),
         }
@@ -131,6 +156,7 @@ class App:
             library = self.library
             out["source"] = self.source.describe()
             out["source"]["can_reveal"] = bool(self.source.can_reveal) and sys.platform == "darwin"
+            out["source"]["albums"] = bool(self.source.albums)
             out["counts"] = library.counts()
             out["settings"] = {"bad_level": library.bad_level, "sim_level": library.sim_level}
             out["classify"] = library.scheme.settings()
@@ -290,6 +316,74 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_post_close(self, body: Dict[str, Any]) -> Dict[str, Any]:
         self.app.close_source()
+        return self.app.status()
+
+    # ---------- API: iCloud 계정 로그인 ----------
+    def _icloud_opened(self, login: Any) -> Dict[str, Any]:
+        self.app.open_icloud(login)
+        self.app.prepare()
+        return dict(self.app.status(), need_code=False)
+
+    def api_post_icloud_login(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Apple ID와 비밀번호로 로그인한다. 확인 코드가 필요하면 need_code 로 알린다."""
+        from .sources import icloud
+
+        if self.app.scanner.running():
+            raise ApiError("스캔이 진행 중입니다. 끝난 뒤에 바꿀 수 있습니다.")
+        # 비밀번호는 여기서 Apple 로그인에만 쓰고, 저장하거나 기록하지 않는다
+        login = icloud.sign_in(str(body.get("apple_id") or ""), str(body.get("password") or ""))
+        if login.needs_code:
+            self.app.icloud_login = login
+            return {"need_code": True, "hint": login.hint(), "account": icloud.mask(login.apple_id)}
+        return self._icloud_opened(login)
+
+    def _pending_login(self) -> Any:
+        login = self.app.icloud_login
+        if login is None:
+            raise ApiError("로그인을 처음부터 다시 해 주세요.", 409)
+        return login
+
+    def api_post_icloud_verify(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        login = self._pending_login()
+        login.verify(str(body.get("code") or ""))
+        return self._icloud_opened(login)
+
+    def api_post_icloud_resend(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        login = self._pending_login()
+        login.resend()
+        return {"hint": login.hint()}
+
+    def api_post_icloud_cancel(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """확인 코드 입력을 그만둔다. 하다 만 로그인이 남긴 파일도 지운다."""
+        from .sources import icloud
+
+        login, self.app.icloud_login = self.app.icloud_login, None
+        if login is not None and login.apple_id != icloud.remembered():
+            icloud.forget(login.apple_id)
+        return {"ok": True}
+
+    def api_post_icloud_resume(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """지난번 로그인 상태가 살아 있으면 비밀번호 없이 이어서 연다."""
+        from .sources import icloud
+
+        if self.app.scanner.running():
+            raise ApiError("스캔이 진행 중입니다. 끝난 뒤에 바꿀 수 있습니다.")
+        login = icloud.resume(icloud.remembered())
+        if login is None:
+            raise ApiError("저장된 로그인이 만료되었습니다. Apple ID와 비밀번호로 다시 로그인해 주세요.", 401)
+        return self._icloud_opened(login)
+
+    def api_post_icloud_logout(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Apple에서 로그아웃하고 이 컴퓨터에 저장된 로그인 상태를 지운다. (분석 결과는 남는다)"""
+        from .sources import icloud
+
+        self.app.icloud_login = None
+        source = self.app.source
+        if source is not None and source.kind == "icloud":
+            self.app.close_source()
+            source.sign_out()  # type: ignore[attr-defined]
+        else:
+            icloud.forget()
         return self.app.status()
 
     def api_post_scan(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -476,10 +570,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.app.busy:
                 raise ApiError("다른 작업(%s)이 진행 중입니다." % self.app.busy, 409)
             self.app.busy = name
+            self.app.progress = None
         try:
             return fn()
         finally:
             self.app.busy = ""
+            self.app.progress = None
 
     def api_post_apply_delete(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
@@ -492,8 +588,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_post_apply_delete_album(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
-        if source.kind != "photos":
-            raise ApiError("사진 앱 보관함에서만 쓸 수 있는 기능입니다.")
+        if not source.albums:
+            raise ApiError("사진 앱 보관함이나 iCloud 사진에서만 쓸 수 있는 기능입니다.")
         return self._exclusive("앨범에 모으기", lambda: actions.collect_delete_album(library, source))
 
     def api_post_apply_classify(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -503,7 +599,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("적용할 분류를 하나 이상 선택해 주세요.")
         if body.get("scheme") not in (None, library.scheme.mode):
             raise ApiError("분류 방법이 화면과 다릅니다. 목록을 새로 고친 뒤 다시 확인해 주세요.", 409)
-        if source.kind == "photos":
+        if source.albums:
             result = self._exclusive("분류", lambda: actions.apply_classify_photos(library, source, buckets))
         else:
             mode = "copy" if body.get("mode") == "copy" else "move"

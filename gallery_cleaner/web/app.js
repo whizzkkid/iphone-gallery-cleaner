@@ -144,6 +144,7 @@
   // ---------- 첫 화면 ----------
   function renderWelcome() {
     const st = S.status;
+    const ic = st.icloud || {};
     const recent = (st.recent || []).filter((r) => r.kind === "folder" && r.path);
     app.innerHTML = "";
     const root = el(`<div class="welcome">
@@ -169,6 +170,22 @@
           <label class="opt"><input type="checkbox" id="folder-recursive" checked> 하위 폴더도 포함</label>
           <div class="grow"></div>
           <button class="btn primary" id="open-folder">이 폴더 정리하기</button>
+        </div>
+        <div class="choice wide" id="icloud-card">
+        <div class="wide-text">
+          <h2>☁️ iCloud 계정</h2>
+          <p>맥의 ‘사진’ 앱을 쓰지 않아도, <b>iCloud 사진</b>을 쓰고 있다면 Apple 계정으로 로그인해서 정리할 수 있습니다. 윈도우·리눅스 컴퓨터에서도 됩니다. 여기서 지운 사진은 <b>아이폰에서도 함께 지워지고</b>, ‘최근 삭제된 항목’에 30일 동안 남습니다.</p>
+          <p class="note">비밀번호는 Apple 로그인에만 쓰고 저장하지 않습니다. 로그인 상태만 이 컴퓨터에 저장되며 ‘로그아웃’하면 지워집니다. Apple이 공식으로 제공하는 방법이 아니라서(웹 iCloud와 같은 통로) Apple 쪽 변경으로 동작하지 않을 수 있습니다.</p>
+        </div>
+        <form class="wide-form" id="icloud-form" autocomplete="on">
+          ${ic.available ? "" : `<p class="note warn">${esc(ic.note || "이 컴퓨터에서는 사용할 수 없습니다.")}</p>`}
+          ${ic.available && ic.saved ? `<button type="button" class="btn primary" id="icloud-resume">${esc(ic.saved)} 계정으로 계속</button>
+            <div class="or"><span>또는 다른 계정으로</span></div>` : ""}
+          <input class="input" id="icloud-id" type="email" name="username" placeholder="Apple ID (이메일)" autocomplete="username" spellcheck="false" ${ic.available ? "" : "disabled"}>
+          <input class="input" id="icloud-pw" type="password" name="password" placeholder="비밀번호" autocomplete="current-password" ${ic.available ? "" : "disabled"}>
+          <button class="btn ${ic.available && ic.saved ? "" : "primary"}" id="icloud-login" ${ic.available ? "" : "disabled"}>iCloud 사진 정리하기</button>
+          ${ic.available && ic.saved ? `<button type="button" class="linkbtn" id="icloud-forget">저장된 로그인 지우기</button>` : ""}
+        </form>
         </div>
       </div>
       ${st.model_ready || !st.use_ai ? "" : `<p class="note" style="margin-top:16px">처음 스캔할 때 사진 내용 분류용 AI 모델(약 335MB)을 한 번 내려받습니다.</p>`}
@@ -204,6 +221,74 @@
       catch (err) { fail(err); b.disabled = false; b.textContent = "사진 앱 보관함 정리하기"; }
     };
     root.querySelectorAll("[data-recent]").forEach((b) => { b.onclick = () => openFolder(b.dataset.recent); });
+
+    // iCloud 계정 로그인
+    const loginBtn = root.querySelector("#icloud-login");
+    const working = (button, text) => { const old = button.textContent; button.disabled = true; button.textContent = text; return () => { button.disabled = false; button.textContent = old; }; };
+    root.querySelector("#icloud-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const id = root.querySelector("#icloud-id"), pw = root.querySelector("#icloud-pw");
+      if (!id.value.trim()) { id.focus(); return toast("Apple ID(이메일)를 입력해 주세요.", true); }
+      if (!pw.value) { pw.focus(); return toast("비밀번호를 입력해 주세요.", true); }
+      const done = working(loginBtn, "로그인하는 중… (최대 1분)");
+      try {
+        const r = await api("icloud/login", { apple_id: id.value.trim(), password: pw.value });
+        pw.value = "";
+        if (r.need_code) { done(); if (await askCode(r)) await refresh(); }
+        else await refresh();
+      } catch (err) { pw.value = ""; done(); fail(err); }
+    };
+    const resume = root.querySelector("#icloud-resume");
+    if (resume) resume.onclick = async () => {
+      const done = working(resume, "로그인 상태 확인 중…");
+      try { await api("icloud/resume", {}); await refresh(); }
+      catch (err) { done(); fail(err); root.querySelector("#icloud-id").focus(); }
+    };
+    const forget = root.querySelector("#icloud-forget");
+    if (forget) forget.onclick = async () => {
+      try { await api("icloud/logout", {}); toast("이 컴퓨터에 저장된 iCloud 로그인을 지웠습니다."); S.view = ""; await refresh(); } catch (err) { fail(err); }
+    };
+  }
+
+  // iCloud 확인 코드 입력 창. 로그인이 끝나면 true.
+  function askCode(info) {
+    return new Promise((resolve) => {
+      const wrap = document.getElementById("modal");
+      wrap.innerHTML = "";
+      const box = el(`<form class="modal" role="dialog" aria-modal="true">
+        <h2>확인 코드 입력</h2>
+        <div class="body">
+          <p><b>${esc(info.account || "")}</b> 계정의 이중 인증입니다. <span id="code-hint">${esc(info.hint || "")}</span></p>
+          <input class="input code" id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000" aria-label="확인 코드 6자리">
+          <p class="note warn" id="code-error" hidden></p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn ghost" data-x="resend">코드 다시 받기</button>
+          <button type="button" class="btn" data-x="no">취소</button>
+          <button class="btn primary" data-x="yes">확인</button>
+        </div></form>`);
+      wrap.appendChild(box);
+      wrap.hidden = false;
+      const input = box.querySelector("#code-input");
+      const error = box.querySelector("#code-error");
+      const say = (text) => { error.textContent = text || ""; error.hidden = !text; };
+      const close = (value) => { wrap.hidden = true; wrap.innerHTML = ""; resolve(value); };
+      box.onsubmit = async (e) => {
+        e.preventDefault();
+        const yes = box.querySelector('[data-x="yes"]');
+        yes.disabled = true; say("");
+        try { await api("icloud/verify", { code: input.value }); close(true); }
+        catch (err) { yes.disabled = false; input.value = ""; input.focus(); say(err.message || String(err)); }
+      };
+      box.querySelector('[data-x="no"]').onclick = async () => { try { await api("icloud/cancel", {}); } catch (e) { /* 이미 닫힘 */ } close(false); };
+      box.querySelector('[data-x="resend"]').onclick = async (e) => {
+        const b = e.currentTarget; b.disabled = true;
+        try { const r = await api("icloud/resend", {}); box.querySelector("#code-hint").textContent = r.hint || ""; say(""); toast("확인 코드를 다시 요청했습니다."); }
+        catch (err) { say(err.message || String(err)); }
+        b.disabled = false; input.focus();
+      };
+      input.focus();
+    });
   }
 
   // ---------- 스캔 진행 ----------
@@ -346,11 +431,12 @@
       <div class="top"><div class="top-inner">
         <div class="titlebar">
           <h1>갤러리 정리</h1>
-          <span class="source-chip" title="${esc(src.path || src.label)}">${src.kind === "photos" ? "📷" : "📁"} ${esc(src.kind === "photos" ? src.label : src.path)}</span>
+          <span class="source-chip" title="${esc(src.path || src.label)}">${SOURCE_ICON[src.kind] || "📁"} ${esc(src.kind === "folder" ? src.path : src.label)}</span>
           <span class="spacer"></span>
           <button class="btn small ghost" id="btn-errors" hidden></button>
           <button class="btn small" id="btn-rescan" title="새로 추가된 사진을 찾고, 살펴볼 연도를 고릅니다">연도 선택 · 다시 스캔</button>
           <button class="btn small ghost" id="btn-close">다른 곳 정리하기</button>
+          ${src.kind === "icloud" ? `<button class="btn small ghost" id="btn-logout" title="Apple에서 로그아웃하고 이 컴퓨터에 저장된 로그인 상태를 지웁니다">로그아웃</button>` : ""}
         </div>
         <div class="tabs" role="tablist">
           ${TABS.map((t, i) => `<button class="tab" role="tab" data-tab="${t.id}"><span class="step">${i + 1}</span>${t.label}<span class="num" data-num="${t.id}"></span></button>`).join("")}
@@ -365,6 +451,11 @@
     root.querySelector("#banner").onclick = (e) => { if (e.target.closest("[data-more-years]")) rescan(); };
     root.querySelector("#btn-close").onclick = async () => { try { await api("close", {}); S.tab = "bad"; await refresh(); } catch (e) { fail(e); } };
     root.querySelector("#btn-errors").onclick = showErrors;
+    const logout = root.querySelector("#btn-logout");
+    if (logout) logout.onclick = async () => {
+      if (!(await dialog({ title: "iCloud에서 로그아웃할까요?", html: "<p>이 컴퓨터에 저장된 로그인 상태를 지웁니다. 지금까지의 분석 결과와 선택은 남아 있어서, 다시 로그인하면 이어서 할 수 있습니다.</p>", confirm: "로그아웃" }))) return;
+      try { await api("icloud/logout", {}); S.tab = "bad"; await refresh(); } catch (e) { fail(e); }
+    };
     updateCounts();
     const c = st.counts || {};
     if (S.tab === "bad" && !c.bad && c.groups) S.tab = "sim";
@@ -403,6 +494,8 @@
         title: `읽지 못한 파일 ${num(r.total)}개`,
         html: `<p>${(S.status.source || {}).kind === "photos"
           ? "사진 앱에서 불러오지 못한 사진입니다. 이 사진들은 건드리지 않습니다. 대부분이 여기에 있다면 터미널에서 <code>./run.sh doctor</code> 를 실행해 원인을 확인해 주세요."
+          : (S.status.source || {}).kind === "icloud"
+            ? "iCloud에서 받지 못한 사진입니다. 이 사진들은 건드리지 않습니다. ‘연도 선택 · 다시 스캔’을 누르면 다시 받아 봅니다."
           : "손상되었거나 지원하지 않는 형식의 파일입니다. 이 파일들은 건드리지 않습니다."}</p><div class="list">${r.items.map((i) => `<div><b>${esc(i.name)}</b> — ${esc(i.reason)}</div>`).join("")}</div>`,
         confirm: "닫기", cancel: false,
       });
@@ -439,6 +532,18 @@
   function reasonBadges(item) {
     const names = (S.options && S.options.reasons) || {};
     return (item.reasons || []).map((r) => `<span class="badge">${esc(names[r] || r)}</span>`).join("");
+  }
+  const SOURCE_ICON = { photos: "📷", icloud: "☁️", folder: "📁" };
+
+  // 오래 걸리는 작업(iCloud는 한 장씩 처리)의 진행을 버튼에 보여 준다. 돌려주는 함수를 부르면 멈춘다.
+  function watchProgress(btn, label) {
+    const timer = setInterval(async () => {
+      try {
+        const p = (await api("status")).progress;
+        if (p && p.total) btn.textContent = `${label} ${num(p.done)} / ${num(p.total)}`;
+      } catch (e) { /* 다음에 다시 */ }
+    }, 1500);
+    return () => clearInterval(timer);
   }
   const DELETE_BADGE = `<span class="badge del">삭제 예정</span>`;
   function cardHtml(item) {
@@ -953,7 +1058,9 @@
     F.items = [];
     const st = S.status;
     const src = st.source;
-    const isPhotos = src.kind === "photos";
+    const isPhotos = !!src.albums;                 // 분류를 앨범으로 만드는 소스 (사진 앱, iCloud)
+    const isCloud = src.kind === "icloud";
+    const lib = isCloud ? "iCloud 사진" : "사진 앱";
     const load = async () => {
       const r = await api(`items?state=delete&offset=${F.items.length}&limit=${PAGE}`);
       F.total = r.total; F.bytes = r.bytes;
@@ -987,7 +1094,9 @@
     pane.innerHTML = `<div class="panels">
       <section class="panel">
         <h2>🗑 삭제</h2>
-        <p class="sub">${isPhotos
+        <p class="sub">${isCloud
+          ? "iCloud 사진의 <b>‘최근 삭제된 항목’</b>으로 옮깁니다. 30일 안에는 되살릴 수 있습니다. <b>아이폰·아이패드에서도 함께 지워집니다.</b> 한 장씩 처리하므로 많으면 시간이 걸립니다."
+          : isPhotos
           ? "사진 앱의 <b>‘최근 삭제된 항목’</b>으로 옮깁니다. 30일 안에는 되살릴 수 있습니다. iCloud 사진을 쓰면 아이폰에서도 함께 지워집니다."
           : "맥의 <b>휴지통</b>으로 옮깁니다. 휴지통을 비우기 전까지는 되살릴 수 있습니다."}</p>
         <div class="bigstat"><b id="fin-n">${num(F.total)}</b><span>장 · <span id="fin-bytes">${bytes(F.bytes)}</span></span></div>
@@ -995,7 +1104,7 @@
         ${delResult ? `<div class="result ${delResult.failed_count ? "bad" : ""}">${esc(delResult.text)}</div>` : ""}
         <div class="actions">
           <button class="btn danger big" id="fin-delete" ${F.total ? "" : "disabled"}>${F.total ? `${num(F.total)}장 삭제하기` : "삭제할 사진이 없습니다"}</button>
-          ${isPhotos && F.total ? `<button class="btn" id="fin-album" title="지우지 않고 사진 앱의 앨범에 모아 두기만 합니다">지우지 않고 ‘삭제 후보’ 앨범에 모으기</button>` : ""}
+          ${isPhotos && F.total ? `<button class="btn" id="fin-album" title="지우지 않고 ${lib}의 앨범에 모아 두기만 합니다">지우지 않고 ‘삭제 후보’ 앨범에 모으기</button>` : ""}
         </div>
         ${F.total ? `<p class="hint" style="margin:14px 0 0">아래는 삭제될 사진입니다. 남기고 싶은 사진은 눌러서 빼세요.</p>` : ""}
         <div class="mini-grid" id="fin-grid">${F.items.map(miniCard).join("")}</div>
@@ -1004,7 +1113,7 @@
       <section class="panel">
         <h2>🗂 분류 적용</h2>
         <p class="sub">${isPhotos
-          ? "남길 사진을 사진 앱의 <b>‘정리 · 이름’ 앨범</b>에 넣습니다. 사진 자체는 그대로이며, 앨범은 언제든 지울 수 있습니다."
+          ? `남길 사진을 ${lib}의 <b>‘정리 · 이름’ 앨범</b>에 넣습니다. 사진 자체는 그대로이며, 앨범은 언제든 지울 수 있습니다.${isCloud ? " 한 장씩 넣으므로 많으면 시간이 걸립니다." : ""}`
           : "남길 사진을 아래 <b>이름의 폴더</b>로 나눠 담습니다. (삭제 예정 사진은 제외)"}</p>
         <p class="method">분류 방법: <b>${esc(method)}</b> <button class="linkbtn" id="fin-method">바꾸기</button></p>
         <div class="bigstat"><b id="fin-sel-n">${num(keepTotal)}</b><span>장 · <span id="fin-sel-b">${F.buckets.length}</span>개 ${place}</span></div>
@@ -1051,7 +1160,9 @@
       const wholeNote = whole ? `<p><b>비슷한 사진 ${num(whole)}묶음은 한 장도 남기지 않고 모두 지웁니다.</b> 의도한 것이 아니라면 ‘비슷한 사진’ 탭에서 남길 사진을 골라 주세요.</p>` : "";
       const ok = await dialog({
         title: `사진 ${num(n)}장을 삭제할까요?`,
-        html: wholeNote + (isPhotos
+        html: wholeNote + (isCloud
+          ? `<ul><li>iCloud 사진의 ‘최근 삭제된 항목’으로 이동합니다 (30일 보관).</li><li><b>아이폰·아이패드 등 같은 계정의 모든 기기에서 지워집니다.</b></li><li>한 장씩 처리하므로 많으면 몇 분 걸립니다. 버튼에 진행 상황이 나오니 끝날 때까지 이 창을 닫지 마세요.</li></ul>`
+          : isPhotos
           ? "<ul><li>사진 앱의 ‘최근 삭제된 항목’으로 이동합니다 (30일 보관).</li><li>iCloud 사진을 쓰고 있다면 <b>아이폰에서도 지워집니다.</b></li><li>이어서 macOS가 한 번 더 확인 창을 띄웁니다.</li></ul>"
           : "<ul><li>맥의 휴지통으로 이동합니다.</li><li>라이브 포토의 짝 영상(.MOV)도 함께 이동합니다.</li><li>휴지통에서 ‘되돌려 놓기’로 복구할 수 있습니다.</li></ul>"),
         confirm: `${num(n)}장 삭제`, danger: true,
@@ -1059,8 +1170,9 @@
       if (!ok) return;
       const btn = e.currentTarget || pane.querySelector("#fin-delete");
       btn.disabled = true; btn.textContent = "삭제하는 중…";
+      const stop = watchProgress(btn, "삭제하는 중…");
       try {
-        const r = await api("apply/delete", { expected: n });
+        const r = await api("apply/delete", { expected: n }).finally(stop);
         let text = `${num(r.deleted)}장을 삭제했습니다 (${bytes(r.bytes)} 확보).`;
         if (r.sidecars) text += ` 라이브 포토 영상 ${num(r.sidecars)}개 포함.`;
         if (r.failed_count) text += ` ${num(r.failed_count)}장은 실패했습니다: ${r.failed.slice(0, 3).map((f) => f.reason).join(" / ")}`;
@@ -1075,11 +1187,14 @@
     const album = pane.querySelector("#fin-album");
     if (album) album.onclick = async () => {
       album.disabled = true;
+      const stop = watchProgress(album, "앨범에 넣는 중…");
       try {
-        const r = await api("apply/delete-album", {});
+        const r = await api("apply/delete-album", {}).finally(stop);
         F.deleteResult = r.failed
           ? { text: `앨범에 넣지 못했습니다: ${r.failed}`, failed_count: 1 }
-          : { text: `사진 앱의 ‘${r.album}’ 앨범에 ${num(r.added)}장을 모았습니다. 사진 앱에서 앨범을 열어 확인한 뒤, 전체 선택(⌘A) 후 ⌘+Delete 로 지울 수 있습니다.`, failed_count: 0 };
+          : { text: isCloud
+              ? `iCloud 사진의 ‘${r.album}’ 앨범에 ${num(r.added)}장을 모았습니다. 아이폰의 사진 앱이나 icloud.com 에서 앨범을 열어 확인한 뒤 지울 수 있습니다.`
+              : `사진 앱의 ‘${r.album}’ 앨범에 ${num(r.added)}장을 모았습니다. 사진 앱에서 앨범을 열어 확인한 뒤, 전체 선택(⌘A) 후 ⌘+Delete 로 지울 수 있습니다.`, failed_count: 0 };
         switchTab("fin");
       } catch (e) { fail(e); album.disabled = false; }
     };
@@ -1121,15 +1236,16 @@
       const ok = await dialog({
         title: isPhotos ? `사진 ${num(count)}장을 앨범에 넣을까요?` : `사진 ${num(count)}장을 ${mode === "copy" ? "복사" : "옮길"}까요?`,
         html: isPhotos
-          ? `<p>사진 앱에 ${names} 앨범(이름 앞에 ‘정리 · ’가 붙습니다)을 만들고 사진을 넣습니다. 사진 자체는 바뀌지 않습니다.</p>${buckets.length > 40 ? `<p><b>앨범이 ${num(buckets.length)}개</b> 만들어집니다. 너무 많다면 ‘기간 단위’를 더 크게(연도별) 바꾸는 것이 좋습니다.</p>` : ""}`
+          ? `<p>${lib}에 ${names} 앨범(이름 앞에 ‘정리 · ’가 붙습니다)을 만들고 사진을 넣습니다. 사진 자체는 바뀌지 않습니다.</p>${buckets.length > 40 ? `<p><b>앨범이 ${num(buckets.length)}개</b> 만들어집니다. 너무 많다면 ‘기간 단위’를 더 크게(연도별) 바꾸는 것이 좋습니다.</p>` : ""}`
           : `<p><b>${esc(dest)}</b> 아래에 ${names} 폴더를 만들고 사진을 ${mode === "copy" ? "복사합니다." : "옮깁니다. ‘되돌리기’로 원래 자리로 돌릴 수 있습니다."}</p>`,
         confirm: "적용",
       });
       if (!ok) return;
       const btn = pane.querySelector("#fin-classify");
       btn.disabled = true; btn.textContent = "적용하는 중…";
+      const stop = watchProgress(btn, "적용하는 중…");
       try {
-        const r = await api("apply/classify", { buckets, scheme: tree.scheme, mode, dest });
+        const r = await api("apply/classify", { buckets, scheme: tree.scheme, mode, dest }).finally(stop);
         const lines = r.by_category.slice(0, 12).map((x) => `<li>${esc(x.label)} — ${num(x.count)}장</li>`).join("") + (r.by_category.length > 12 ? `<li>… 외 ${num(r.by_category.length - 12)}개</li>` : "");
         let html = `<b>${num(r.total)}장</b>을 ${isPhotos ? "앨범에 넣었습니다." : (mode === "copy" ? "복사했습니다." : "옮겼습니다.")} ${isPhotos ? "" : esc(r.dest)}<ul>${lines}</ul>`;
         if (r.failed_count) html += `<p>${num(r.failed_count)}건 실패: ${esc(r.failed.slice(0, 3).map((f) => `${f.name} (${f.reason})`).join(", "))}</p>`;

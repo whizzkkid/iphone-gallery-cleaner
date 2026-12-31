@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from . import categories
 from .library import Library
-from .sources.base import Source, SourceError
+from .sources.base import ALBUM_PREFIX, DELETE_ALBUM, Source, SourceError
 
 UNDO_FILE = "last_classify.json"
 DEFAULT_DEST_NAME = "분류"
@@ -228,9 +228,7 @@ def undo_classify(library: Library, source: Source) -> Dict[str, Any]:
 
 
 def apply_classify_photos(library: Library, source: Source, buckets: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-    """사진 앱 모드: '정리 · 분류이름' 앨범에 사진을 넣는다. (사진 자체는 그대로)"""
-    from .sources.photos import ALBUM_PREFIX
-
+    """사진 앱·iCloud 모드: '정리 · 분류이름' 앨범에 사진을 넣는다. (사진 자체는 그대로)"""
     plan = classify_plan(library, buckets)
     # 사진 앱은 앨범을 만든 순서대로 보여 주므로, 기간별일 때는 오래된 기간부터 만든다
     order = list(reversed(list(plan))) if library.scheme.uses_period else list(plan)
@@ -239,7 +237,7 @@ def apply_classify_photos(library: Library, source: Source, buckets: Optional[It
     title_to_id = {ALBUM_PREFIX + plan[bid]["label"]: bid for bid in plan}
     counts = [{"id": title_to_id.get(t, ""), "label": t, "count": n} for t, n in result.get("albums", {}).items()]
     failed = [{"name": t, "reason": r} for t, r in result.get("failed", {}).items()]
-    return {"mode": "album", "dest": "사진 앱 앨범", "total": sum(c["count"] for c in counts), "by_category": counts, "failed": failed, "failed_count": len(failed), "can_undo": False}
+    return {"mode": "album", "dest": "앨범", "total": sum(c["count"] for c in counts), "by_category": counts, "failed": failed, "failed_count": len(failed), "can_undo": False}
 
 
 def collect_delete_album(library: Library, source: Source) -> Dict[str, Any]:
@@ -247,8 +245,6 @@ def collect_delete_album(library: Library, source: Source) -> Dict[str, Any]:
 
     사진 앱에서 그 앨범을 열어 직접 확인하고 지우고 싶을 때 쓴다.
     """
-    from .sources.photos import DELETE_ALBUM
-
     with library.lock:
         targets = library.to_delete()
     if not targets:

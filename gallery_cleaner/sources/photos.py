@@ -16,10 +16,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from PIL import Image
 
 from .. import imaging, mainloop
-from .base import Entry, Source, SourceError
+from .base import ALBUM_PREFIX, DELETE_ALBUM, Entry, Source, SourceError  # noqa: F401
 
-ALBUM_PREFIX = "정리 · "
-DELETE_ALBUM = "정리 · 삭제 후보"
 
 _AUTH_NAMES = {0: "not_determined", 1: "restricted", 2: "denied", 3: "authorized", 4: "limited"}
 _SUBTYPE_SCREENSHOT = 1 << 2
@@ -157,6 +155,7 @@ PERMISSION_HELP = (
 
 class PhotosSource(Source):
     kind = "photos"
+    albums = True
     workers = 2
     can_reveal = False
 
