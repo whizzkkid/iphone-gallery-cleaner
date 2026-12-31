@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import threading
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image
 
-from .. import imaging
+from .. import imaging, mainloop
 from .base import Entry, Source, SourceError
 
 ALBUM_PREFIX = "정리 · "
@@ -22,6 +24,29 @@ DELETE_ALBUM = "정리 · 삭제 후보"
 _AUTH_NAMES = {0: "not_determined", 1: "restricted", 2: "denied", 3: "authorized", 4: "limited"}
 _SUBTYPE_SCREENSHOT = 1 << 2
 _SUBTYPE_LIVE = 1 << 3
+
+# 사진 한 장을 불러오는 방법들. 앞의 것이 안 되면 뒤의 것을 차례로 시도한다.
+WAY_LABELS = {
+    "image": "크기를 맞춘 이미지",
+    "data": "이 맥에 있는 원본 파일",
+    "async": "크기를 맞춘 이미지(기다려 받기)",
+    "thumb": "이 맥에 있는 작은 미리보기",
+    "download": "iCloud에서 원본 받아 오기",
+}
+# 원본이 이 맥에 없는 사진은 iCloud에서 원본을 받아 와도 되는지 (--download-originals)
+DOWNLOAD_ENV = "GALLERY_CLEANER_DOWNLOAD"
+# 사진 앱이 돌려주는 오류 번호(PHPhotosErrorDomain) 가운데 뜻을 풀어 줄 것들
+_ERROR_NAMES = {
+    3164: "원본이 iCloud에만 있음",
+    3169: "네트워크 오류",
+    3305: "저장 공간 부족",
+    3303: "파일을 찾을 수 없음",
+    3072: "취소됨",
+}
+_CLOUD_ONLY = 3164
+ASYNC_TIMEOUT = 40.0  # iCloud에서 받아 오기를 사진 한 장당 기다리는 시간(초)
+DIAGNOSE_TIMEOUT = 20.0  # 점검(doctor)할 때 기다리는 시간(초)
+_ASYNC_GIVE_UP = 4    # 연달아 이만큼 실패하면 그 방법은 더 시도하지 않는다
 
 
 def _frameworks():
@@ -34,6 +59,58 @@ def _frameworks():
     except Exception as exc:
         raise SourceError("사진 앱 연동 모듈(pyobjc-framework-Photos)을 불러올 수 없습니다: %s" % exc)
     return objc, Foundation, Photos
+
+
+_appkit: Optional[Dict[str, Any]] = None
+_appkit_lock = threading.Lock()
+
+
+def _has_class(name: str) -> bool:
+    try:
+        import objc
+
+        objc.lookUpClass(name)
+        return True
+    except Exception:
+        return False
+
+
+def load_appkit() -> Dict[str, Any]:
+    """AppKit을 이 프로그램에 올린다.
+
+    사진 앱은 크기를 맞춘 이미지를 NSImage 로 돌려주는데, NSImage 는 AppKit 안에 있다.
+    터미널에서 도는 파이썬은 AppKit을 스스로 올리지 않으므로 여기서 올려 둔다.
+    돌려주는 값: before/after = 올리기 전/후에 NSImage 가 있었는지, loaded = 올리기에 성공했는지.
+    """
+    global _appkit
+    with _appkit_lock:
+        if _appkit is None:
+            state: Dict[str, Any] = {"before": _has_class("NSImage"), "loaded": False, "error": ""}
+            try:
+                import AppKit  # noqa: F401
+
+                state["loaded"] = True
+            except Exception as exc:
+                state["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+            state["after"] = _has_class("NSImage")
+            _appkit = state
+        return dict(_appkit)
+
+
+def _dump(info) -> str:
+    """사진 앱 응답에 딸려 온 정보를 짧게 적는다 (점검 출력용)."""
+    parts = []
+    try:
+        for key in sorted(str(k) for k in list(info)):
+            value = info[key]
+            name = key.replace("PHImage", "").replace("Key", "")
+            if isinstance(value, (bool, int, float)):
+                parts.append("%s=%s" % (name, int(value) if float(value).is_integer() else value))
+            else:
+                parts.append("%s=<%s>" % (name, value.__class__.__name__))
+    except Exception:
+        pass
+    return ", ".join(parts)[:200]
 
 
 def available() -> Tuple[bool, str]:
@@ -91,6 +168,11 @@ class PhotosSource(Source):
         self.limited = status == "limited"
         self._assets: Dict[str, Any] = {}
         self._lock = threading.Lock()
+        self.appkit = load_appkit()
+        self.download = os.environ.get(DOWNLOAD_ENV, "") == "1"
+        self._prefer = "image"   # 마지막으로 통한 불러오기 방법
+        self._async_fails = 0
+        self._async_off = False
 
     @property
     def id(self) -> str:
@@ -173,56 +255,236 @@ class PhotosSource(Source):
         return asset
 
     # ---------- 이미지 읽기 ----------
+    # 사진 앱이 이미지를 주는 길이 여러 가지라서, 하나가 안 되면 다음 방법을 차례로 시도한다.
     def _nsimage_to_pil(self, image) -> Image.Image:
         data = image.TIFFRepresentation()
         if data is None:
             raise SourceError("이미지를 변환할 수 없습니다.")
-        try:
-            raw = bytes(data)
-        except Exception:
-            raw = data.bytes().tobytes()
-        pil = Image.open(io.BytesIO(raw))
+        pil = Image.open(io.BytesIO(self._bytes(data)))
         pil.load()
         return imaging.to_rgb(pil)
 
-    def open_image(self, key: str, max_side: int) -> Tuple[Image.Image, Dict[str, Any]]:
-        Photos, Foundation = self._Photos, self._Foundation
+    @staticmethod
+    def _bytes(data) -> bytes:
+        try:
+            return bytes(data)
+        except Exception:
+            return data.bytes().tobytes()
+
+    def _flags(self, box: Dict[str, Any]) -> Dict[str, Any]:
+        """사진 앱의 응답에서 '왜 이미지가 없는지'를 알려 주는 값만 뽑는다."""
+        out: Dict[str, Any] = {
+            "called": bool(box.get("called")), "cloud": False, "cancelled": False, "timeout": False,
+            "error": "", "code": None, "raw": "",
+        }
+        info = box.get("info")
+        if info is None:
+            return out
+        out["raw"] = _dump(info)
+
+        def value(name: str):
+            key = getattr(self._Photos, name, name)
+            try:
+                return info.get(key)
+            except Exception:
+                return None
+
+        out["cloud"] = bool(value("PHImageResultIsInCloudKey"))
+        out["cancelled"] = bool(value("PHImageCancelledKey"))
+        error = value("PHImageErrorKey")
+        if error is not None:
+            try:
+                out["error"] = "%s %s: %s" % (error.domain(), error.code(), error.localizedDescription())
+                if str(error.domain()) == "PHPhotosErrorDomain":
+                    out["code"] = int(error.code())
+            except Exception:
+                out["error"] = str(error)
+            if out["code"] == _CLOUD_ONLY:
+                out["cloud"] = True
+        return out
+
+    def _options(self, network: bool, delivery: str = "high", sync: bool = True):
+        Photos = self._Photos
+        options = Photos.PHImageRequestOptions.alloc().init()
+        options.setSynchronous_(bool(sync))
+        options.setNetworkAccessAllowed_(bool(network))  # iCloud에만 있는 사진을 받아 와도 되는지
+        if delivery == "fast":
+            options.setDeliveryMode_(getattr(Photos, "PHImageRequestOptionsDeliveryModeFastFormat", 2))
+        else:
+            options.setDeliveryMode_(getattr(Photos, "PHImageRequestOptionsDeliveryModeHighQualityFormat", 1))
+        options.setResizeMode_(getattr(Photos, "PHImageRequestOptionsResizeModeFast", 1))
+        return options
+
+    def _ask_image(self, asset, max_side: int, network: bool, delivery: str = "high", timeout: float = 0.0):
+        """'이 크기로 줄인 이미지'를 요청한다. timeout 이 0보다 크면 비동기로 요청하고 그만큼 기다린다."""
+        Photos = self._Photos
+        manager = Photos.PHImageManager.defaultManager()
+        sync = timeout <= 0
+        box: Dict[str, Any] = {}
+        done = threading.Event()
+
+        def handler(image, info):
+            box["called"] = True
+            box["image"], box["info"] = image, info
+            done.set()
+
+        request = manager.requestImageForAsset_targetSize_contentMode_options_resultHandler_(
+            asset,
+            self._Foundation.NSMakeSize(float(max_side), float(max_side)),
+            getattr(Photos, "PHImageContentModeAspectFit", 0),
+            self._options(network, delivery, sync),
+            handler,
+        )
+        if not sync and not mainloop.wait(done, timeout):
+            try:
+                manager.cancelImageRequest_(request)
+            except Exception:
+                pass
+            flags = self._flags({})
+            flags["timeout"] = True
+            return None, flags
+        flags = self._flags(box)
+        image = box.get("image")
+        return (self._nsimage_to_pil(image) if image is not None else None), flags
+
+    def _ask_data(self, asset, max_side: int, network: bool):
+        """원본 파일(편집했다면 편집본)의 데이터를 받아 직접 연다."""
+        manager = self._Photos.PHImageManager.defaultManager()
+        box: Dict[str, Any] = {}
+
+        def handler(data, uti, orientation, info):
+            box["called"] = True
+            box["data"], box["info"] = data, info
+
+        options = self._options(network)
+        try:
+            request = manager.requestImageDataAndOrientationForAsset_options_resultHandler_
+        except AttributeError:  # macOS 10.14 이하
+            request = manager.requestImageDataForAsset_options_resultHandler_
+        request(asset, options, handler)
+        flags = self._flags(box)
+        data = box.get("data")
+        if data is None:
+            return None, flags
+        pil, _ = imaging.open_image(self._bytes(data), max_side)
+        return pil, flags
+
+    def _try(self, way: str, asset, max_side: int, timeout: float):
+        if way == "image":
+            return self._ask_image(asset, max_side, network=True)
+        if way == "data":
+            return self._ask_data(asset, max_side, network=False)
+        if way == "async":
+            return self._ask_image(asset, max_side, network=True, timeout=timeout)
+        if way == "download":
+            return self._ask_data(asset, max_side, network=True)
+        return self._ask_image(asset, max_side, network=False, delivery="fast")
+
+    def _attempt(self, way: str, asset, max_side: int, timeout: float = 0.0):
+        try:
+            return self._try(way, asset, max_side, timeout or ASYNC_TIMEOUT)
+        except Exception as exc:
+            flags = self._flags({"called": True})
+            flags["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+            return None, flags
+
+    def _load(self, asset, max_side: int):
+        """(이미지, 성공한 방법)을 돌려준다. 모든 방법이 실패하면 이유를 담아 SourceError."""
+        prefer = self._prefer
+        ways = [prefer] + [w for w in ("image", "data", "async") if w != prefer] + ["thumb"]
+        if self.download and prefer != "download":
+            ways.append("download")  # 다른 길이 없을 때만 원본을 받아 온다
+        trace: List[Tuple[str, Dict[str, Any]]] = []
+        for way in ways:
+            if way == "async" and (self._async_off or not mainloop.can_wait()):
+                continue
+            pil, flags = self._attempt(way, asset, max_side)
+            trace.append((way, flags))
+            if way == "async":
+                self._async_fails = 0 if pil is not None else self._async_fails + 1
+                if self._async_fails >= _ASYNC_GIVE_UP:
+                    self._async_off = True  # 계속 안 되면 사진마다 기다리지 않도록 그만둔다
+            if pil is not None:
+                if way != "thumb":
+                    self._prefer = way  # 다음 사진은 통했던 방법부터 시도한다
+                return pil, way
+        raise SourceError(self._explain(trace))
+
+    @staticmethod
+    def _brief(flags: Dict[str, Any]) -> str:
+        if flags.get("timeout"):
+            return "시간 초과"
+        if flags.get("code") in _ERROR_NAMES:
+            return "%s (오류 %d)" % (_ERROR_NAMES[flags["code"]], flags["code"])
+        if flags.get("error"):
+            return str(flags["error"])[:70]
+        if flags.get("cloud"):
+            return "iCloud에만 있음"
+        if flags.get("cancelled"):
+            return "취소됨"
+        return "빈 응답" if flags.get("called") else "응답 없음"
+
+    def _explain(self, trace: List[Tuple[str, Dict[str, Any]]]) -> str:
+        if any(flags.get("cloud") for _, flags in trace):
+            reason = "iCloud에만 있는 사진인데 이 맥으로 받아 오지 못했습니다."
+        elif any(flags.get("error") for _, flags in trace):
+            reason = "사진 앱이 오류를 돌려주었습니다."
+        elif not any(flags.get("called") for _, flags in trace):
+            reason = "사진 앱이 응답하지 않았습니다."
+        else:
+            reason = "사진 앱이 이미지를 주지 않았습니다."
+        detail = ", ".join("%s: %s" % (WAY_LABELS[way], self._brief(flags)) for way, flags in trace)
+        return "사진을 불러오지 못했습니다. %s (%s)" % (reason, detail)
+
+    def diagnose(self, key: str, max_side: int = 1024) -> List[Dict[str, Any]]:
+        """점검용: 이 사진을 방법별로 한 번씩 불러 보고 결과를 돌려준다.
+
+        'iCloud에서 원본 받아 오기'는 실제로 원본을 내려받으므로, 다른 방법으로 큰 이미지를 얻지 못했을 때만 해 본다.
+        """
+        rows: List[Dict[str, Any]] = []
         with self._objc.autorelease_pool():
             asset = self._asset(key)
-            options = Photos.PHImageRequestOptions.alloc().init()
-            options.setSynchronous_(True)
-            options.setNetworkAccessAllowed_(True)  # iCloud에만 있는 사진은 필요한 크기만 받아 온다
-            options.setDeliveryMode_(getattr(Photos, "PHImageRequestOptionsDeliveryModeHighQualityFormat", 1))
-            options.setResizeMode_(getattr(Photos, "PHImageRequestOptionsResizeModeFast", 1))
-            box: Dict[str, Any] = {}
+            got_full = False
+            for way in ("image", "data", "async", "thumb", "download"):
+                row: Dict[str, Any] = {
+                    "way": way, "label": WAY_LABELS[way], "ok": False, "skipped": False,
+                    "size": None, "seconds": 0.0, "note": "",
+                }
+                rows.append(row)
+                if way == "async" and not mainloop.can_wait():
+                    row["skipped"], row["note"] = True, "기다릴 수 없어 건너뜀"
+                    continue
+                if way == "download" and got_full:
+                    row["skipped"], row["note"] = True, "필요 없음"
+                    continue
+                started = time.monotonic()
+                pil, flags = self._attempt(way, asset, max_side, timeout=DIAGNOSE_TIMEOUT)
+                row["seconds"] = round(time.monotonic() - started, 2)
+                if pil is not None:
+                    row["ok"], row["size"] = True, pil.size
+                    got_full = got_full or way != "thumb"
+                else:
+                    row["note"] = self._brief(flags)
+                    if flags.get("raw") and flags.get("code") is None:
+                        row["note"] += " [%s]" % flags["raw"]
+        return rows
 
-            def handler(image, info):
-                box["image"] = image
-                box["info"] = info
-
-            self._Photos.PHImageManager.defaultManager().requestImageForAsset_targetSize_contentMode_options_resultHandler_(
-                asset,
-                Foundation.NSMakeSize(float(max_side), float(max_side)),
-                getattr(Photos, "PHImageContentModeAspectFit", 0),
-                options,
-                handler,
-            )
-            image = box.get("image")
-            if image is None:
-                detail = ""
-                try:
-                    error = (box.get("info") or {}).get("PHImageErrorKey")
-                    detail = str(error.localizedDescription()) if error is not None else ""
-                except Exception:
-                    pass
-                raise SourceError("사진을 불러오지 못했습니다. %s" % detail)
-            pil = self._nsimage_to_pil(image)
+    def open_image(self, key: str, max_side: int) -> Tuple[Image.Image, Dict[str, Any]]:
+        Photos = self._Photos
+        with self._objc.autorelease_pool():
+            asset = self._asset(key)
+            pil, way = self._load(asset, max_side)
             if max(pil.size) > max_side:
                 pil.thumbnail((max_side, max_side), imaging._LANCZOS)
 
+            width, height = int(asset.pixelWidth()), int(asset.pixelHeight())
+            wanted = min(max_side, max(width, height) or max_side)
             info: Dict[str, Any] = {
-                "width": int(asset.pixelWidth()), "height": int(asset.pixelHeight()),
+                "width": width, "height": height,
                 "taken": None, "camera": "", "lens": "", "comment": "", "software": "", "format": "",
+                "way": way,
+                # 큰 이미지를 받지 못해 작은 미리보기만 얻은 경우 (흐림 판정에는 쓸 수 없다)
+                "lowres": max(pil.size) < wanted * 0.75,
             }
             try:  # 원본 파일 이름과 크기 (화면 표시용)
                 resources = Photos.PHAssetResource.assetResourcesForAsset_(asset)

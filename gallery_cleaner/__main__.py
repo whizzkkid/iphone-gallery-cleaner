@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import sys
 import threading
+import unicodedata
 import webbrowser
 
 from . import __version__
@@ -14,7 +16,15 @@ def doctor() -> int:
     """환경 점검: 맥에서 문제가 생겼을 때 어디가 막혔는지 보여 준다."""
     print("갤러리 정리 %s 환경 점검" % __version__)
     print("- 파이썬:", sys.version.split()[0], "/", platform.platform())
+    if sys.platform == "darwin":
+        try:
+            import objc
+
+            print("- macOS:", platform.mac_ver()[0], "/ pyobjc", getattr(objc, "__version__", "?"))
+        except Exception as exc:
+            print("- macOS:", platform.mac_ver()[0], "/ pyobjc 를 불러올 수 없습니다:", exc)
     ok = True
+    caution = False
     for module, why in (("numpy", "분석"), ("PIL", "이미지 읽기"), ("pillow_heif", "HEIC(아이폰 사진) 읽기"), ("onnxruntime", "AI 분류"), ("send2trash", "휴지통으로 보내기"), ("certifi", "모델 내려받기")):
         try:
             mod = __import__(module)
@@ -44,12 +54,17 @@ def doctor() -> int:
                 status = photos.authorization(request=True)
                 print("- 사진 앱 권한:", status)
                 if status in ("authorized", "limited"):
+                    kit = photos.load_appkit()  # 주 스레드에서 먼저 올려 둔다
+                    print("- 이미지 구성요소(AppKit): %s / NSImage: 올리기 전 %s → 후 %s" % (
+                        "올림" if kit["loaded"] else "올리지 못함 (%s)" % kit["error"],
+                        "있음" if kit["before"] else "없음", "있음" if kit["after"] else "없음"))
                     source = photos.PhotosSource()
                     entries = source.list()
                     print("  [OK] 사진 %d장을 찾았습니다." % len(entries))
                     if entries:
-                        image, info = source.open_image(entries[-1].key, 512)
-                        print("  [OK] 사진 불러오기: %s %s" % (info.get("name", ""), image.size))
+                        loading = _like_the_app(lambda: _check_photo_loading(source, entries))
+                        ok = ok and loading != "problem"
+                        caution = loading == "caution"
                 else:
                     ok = False
                     print("  [문제]", photos.PERMISSION_HELP)
@@ -58,8 +73,126 @@ def doctor() -> int:
                 print("  [문제] 사진 앱 접근 중 오류 →", repr(exc))
     else:
         print("- 사진 앱 연동: macOS가 아니므로 폴더 모드만 사용할 수 있습니다.")
-    print("결과:", "모두 정상입니다." if ok else "위의 [문제] 항목을 확인해 주세요.")
+    if not ok:
+        print("결과: 위의 [문제] 항목을 확인해 주세요.")
+    elif caution:
+        print("결과: 쓸 수 있습니다. 위의 [주의] 항목을 확인해 주세요.")
+    else:
+        print("결과: 모두 정상입니다.")
     return 0 if ok else 1
+
+
+def _like_the_app(work):
+    """앱과 같은 조건으로 실행한다: 일은 다른 스레드가 하고, 주 스레드는 실행 루프를 돈다."""
+    from . import mainloop
+
+    if not mainloop.available():
+        return work()
+    box = {}
+
+    def run() -> None:
+        try:
+            box["value"] = work()
+        except BaseException as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, name="doctor")
+    try:
+        mainloop.run_while(thread.is_alive, start=thread.start)
+    finally:
+        if thread.ident is not None:
+            thread.join()
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _pad(text: str, width: int) -> str:
+    """한글은 두 칸을 차지하므로 화면 폭에 맞춰 빈칸을 채운다."""
+    used = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+    return text + " " * max(0, width - used)
+
+
+def _check_photo_loading(source, entries) -> str:
+    """사진 앱에서 사진 몇 장을 방법별로 불러 보고, 어떤 방법이 통하는지와 다음에 할 일을 알려 준다.
+
+    돌려주는 값: "ok"(그대로 쓰면 됨) / "caution"(쓸 수 있지만 확인할 것이 있음) / "problem"(불러오지 못함)
+    """
+    from .sources import photos
+
+    count = min(5, len(entries))
+    step = (len(entries) - 1) / float(count - 1) if count > 1 else 0.0
+    picks = [entries[int(round(i * step))] for i in range(count)]  # 오래된 사진부터 최근 사진까지 고르게
+    print("- 사진 불러오기 점검: 사진 %d장을 방법별로 불러 봅니다. (길면 몇 분 걸립니다)" % count)
+    print("  (다른 방법이 모두 안 되는 사진은 iCloud에서 원본을 받아 봅니다. 사진은 바뀌지 않습니다.)")
+    worked = {way: 0 for way in photos.WAY_LABELS}
+    tried = {way: 0 for way in photos.WAY_LABELS}
+    full = small = fetched = 0
+    for number, entry in enumerate(picks, 1):
+        print("  사진 %d (%dx%d)" % (number, entry.width, entry.height))
+        ok = set()
+        for row in source.diagnose(entry.key):
+            label = _pad(row["label"], 30)
+            if row["skipped"]:
+                print("    [생략] %s %s" % (label, row["note"]))
+                continue
+            tried[row["way"]] += 1
+            if row["ok"]:
+                ok.add(row["way"])
+                worked[row["way"]] += 1
+                print("    [OK]   %s %dx%d, %.2f초" % (label, row["size"][0], row["size"][1], row["seconds"]))
+            else:
+                print("    [실패] %s %s, %.2f초" % (label, row["note"], row["seconds"]))
+        if ok & {"image", "data", "async"}:
+            full += 1
+        elif "thumb" in ok:
+            small += 1
+        elif "download" in ok:
+            fetched += 1
+    print("  요약: " + ", ".join("%s %d/%d" % (photos.WAY_LABELS[way], worked[way], tried[way]) for way in photos.WAY_LABELS))
+    failed = count - full - small - fetched
+    if failed:
+        print("  [문제] %d장 중 %d장은 어떤 방법으로도 불러오지 못했습니다." % (count, failed))
+        print("         위의 '이미지 구성요소'와 '사진 불러오기 점검' 출력 전체를 알려 주시면 원인을 찾는 데 도움이 됩니다.")
+        return "problem"
+    if fetched:
+        print("  [주의] %d장 중 %d장은 iCloud에서 원본을 받아 와야만 읽을 수 있습니다." % (count, fetched))
+        print("         아래처럼 실행하면 그런 사진의 원본을 받아 가며 분석합니다. 사진마다 원본(몇 MB)을 받으므로 시간과 데이터가 많이 듭니다.")
+        print("           ./run.sh --photos --download-originals")
+        return "caution"
+    if small:
+        print("  [주의] %d장 중 %d장은 작은 미리보기만 얻었습니다. 그 사진들은 흐림 판정에서 빠집니다." % (count, small))
+    else:
+        print("  [OK] 사진 %d장을 모두 불러왔습니다." % count)
+    print("         ./run.sh --photos 로 실행하면 됩니다.")
+    return "caution" if small else "ok"
+
+
+def _serve(server) -> None:
+    """서버를 돌린다. macOS에서는 주 스레드가 실행 루프를 돌아야 사진 앱의 응답을 받을 수 있다."""
+    from . import mainloop
+
+    thread = None
+    try:
+        if mainloop.available():
+            thread = threading.Thread(target=server.serve_forever, name="http", daemon=True)
+            thread.start()
+            try:
+                mainloop.run()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # 실행 루프를 못 돌려도 화면은 계속 쓸 수 있게 한다
+                print("(참고) 실행 루프를 시작하지 못했습니다:", exc)
+            while thread.is_alive():
+                thread.join(0.5)
+        else:
+            server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n종료합니다.")
+    finally:
+        if thread is not None:
+            server.shutdown()
+        server.server_close()
 
 
 def main() -> int:
@@ -70,6 +203,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0, help="포트 번호 (기본 8765)")
     parser.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않기")
     parser.add_argument("--no-ai", action="store_true", help="AI 모델 없이 실행 (내용 분류는 생략)")
+    parser.add_argument("--download-originals", action="store_true",
+                        help="사진 앱 보관함: 이 맥에 원본이 없는 사진은 iCloud에서 원본을 받아 분석 (시간·데이터가 많이 듦)")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args()
 
@@ -78,29 +213,42 @@ def main() -> int:
 
     from .server import App, make_server
 
+    if args.download_originals:
+        from .sources import photos
+
+        os.environ[photos.DOWNLOAD_ENV] = "1"
+    if sys.platform == "darwin":  # 사진 앱이 이미지를 만들 수 있도록, 주 스레드에서 AppKit을 먼저 올려 둔다
+        try:
+            from .sources import photos
+
+            photos.load_appkit()
+        except Exception:
+            pass
+
     app = App()
     app.use_ai = not args.no_ai
     server = make_server(app, args.port)
     url = "http://127.0.0.1:%d/" % app.port
 
-    if args.folder or args.photos:
+    def open_now() -> None:
         try:
             app.open_source("photos" if args.photos else "folder", args.folder or "")
             app.scanner.start(app.library, app.source, app.use_ai)
         except Exception as exc:
             print("소스를 열 수 없습니다:", exc)
 
+    if args.folder or args.photos:
+        # 주 스레드가 실행 루프를 돌기 시작한 뒤에 열도록 잠깐 뒤로 미룬다
+        threading.Timer(0.3, open_now).start()
+
     print("갤러리 정리 %s" % __version__)
     print("브라우저에서 열기:", url)
     print("끝내려면 이 창에서 Ctrl+C 를 누르세요.")
+    if args.download_originals:
+        print("(원본 받아 오기 켬: 사진 앱 보관함에서 이 맥에 원본이 없는 사진은 iCloud에서 원본을 받아 분석합니다.)")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n종료합니다.")
-    finally:
-        server.server_close()
+    _serve(server)
     return 0
 
 
