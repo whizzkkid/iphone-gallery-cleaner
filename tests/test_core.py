@@ -157,7 +157,8 @@ def test_decisions_and_delete_go_to_trash(gallery):
     library.decide([by_name["IMG_0010.JPG"].id], "keep")           # 흐려도 남기기로
     group = library.groups[0]
     assert not library.group_resolved(group)
-    assert not library.resolve_group(group["id"], "keep", [])      # 한 장도 안 남기는 선택은 거부
+    assert not library.resolve_group(group["id"], "keep", [987654])  # 이 묶음에 없는 사진만 고른 선택은 거부
+    assert not library.group_resolved(group)
     assert library.resolve_group(group["id"], "keep", [by_name["IMG_0022.JPG"].id])
     assert library.group_resolved(group)
     library.decide([by_name["IMG_0001.JPG"].id], "delete")         # 라이브 포토도 지워 본다
@@ -171,6 +172,30 @@ def test_decisions_and_delete_go_to_trash(gallery):
         assert (gallery / kept).exists()
     assert library.to_delete() == [] and library.groups == []
     assert len(library.alive()) == 6
+
+
+def test_similar_group_can_be_deleted_entirely(gallery):
+    """비슷한 사진 묶음은 한 장도 남기지 않고 모두 지울 수 있다."""
+    source, library = scan(gallery)
+    group = library.groups[0]
+    members = [library.items[i] for i in group["members"]]
+    assert library.counts()["groups_none_kept"] == 0
+
+    assert library.resolve_group(group["id"], "delete_all")
+    assert library.group_resolved(group) and all(it.decision == "delete" for it in members)
+    assert library.counts()["groups_none_kept"] == 1               # 삭제 전에 한 번 더 알려 줄 묶음 수
+    assert set(names(members)) <= set(names(library.to_delete()))
+
+    assert library.resolve_group(group["id"], "keep", [members[0].id])
+    assert library.counts()["groups_none_kept"] == 0
+    assert library.resolve_group(group["id"], "keep", [])           # 남길 사진을 비워 보내도 '모두 삭제'
+    assert all(it.decision == "delete" for it in members) and library.counts()["groups_none_kept"] == 1
+
+    result = actions.apply_delete(library, source)
+    assert result["failed_count"] == 0
+    for it in members:
+        assert not (gallery / it.key).exists()
+    assert library.groups == [] and library.counts()["groups_none_kept"] == 0
 
 
 def test_state_survives_restart_and_rescan(gallery):

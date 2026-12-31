@@ -337,6 +337,8 @@ class Library:
                 keep_ids = {it.id for it in members}
             elif action == "recommended":
                 keep_ids = {group["best"]}
+            elif action == "delete_all":
+                keep_ids = set()  # 묶음의 사진을 모두 지운다
             elif action == "reset":
                 for it in members:
                     it.decision = None
@@ -344,8 +346,8 @@ class Library:
                 return True
             else:
                 keep_ids = {int(i) for i in (keep or [])}
-                if not keep_ids & {it.id for it in members}:
-                    return False  # 한 장도 남기지 않는 선택은 받지 않는다
+                if keep_ids and not keep_ids & {it.id for it in members}:
+                    return False  # 이 묶음에 없는 사진만 고른 선택은 받지 않는다 (빈 선택은 '모두 삭제')
             for it in members:
                 it.decision = "keep" if it.id in keep_ids else "delete"
             self.store.save(members)
@@ -422,6 +424,11 @@ class Library:
             bad = [it for it in alive if self.reasons(it)]
             deletions = [it for it in alive if self.effective(it) == "delete"]
             unresolved = sum(1 for g in self.groups if not self.group_resolved(g))
+            none_kept = 0  # 한 장도 남기지 않고 모두 지우는 묶음 수 (삭제 전에 한 번 더 알려 주려고 센다)
+            for g in self.groups:
+                members = [self.items[i] for i in g["members"] if i in self.items and not self.items[i].gone]
+                if members and all(self.effective(it) == "delete" for it in members):
+                    none_kept += 1
             return {
                 "total": len(alive),
                 "pending": sum(1 for it in self.items.values() if not it.gone and not it.ver),
@@ -430,6 +437,7 @@ class Library:
                 "bad_delete": sum(1 for it in bad if self.effective(it) == "delete"),
                 "groups": len(self.groups),
                 "groups_unresolved": unresolved,
+                "groups_none_kept": none_kept,
                 "group_photos": sum(len(g["members"]) for g in self.groups),
                 "to_delete": len(deletions),
                 "to_delete_bytes": sum(it.size for it in deletions),
