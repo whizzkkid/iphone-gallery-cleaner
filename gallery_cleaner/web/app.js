@@ -430,13 +430,16 @@
   function groupHtml(g) {
     const first = g.items[0] || {};
     const kept = keptIds(g).length;
-    return `<section class="group ${g.resolved ? "resolved" : ""}" data-group="${g.id}">
+    const noneKept = g.resolved && !kept;
+    const status = !g.resolved ? "고르는 중" : noneKept ? `모두 삭제 · ${g.items.length}장` : `${kept}장 남김 · ${g.items.length - kept}장 삭제`;
+    return `<section class="group ${g.resolved ? "resolved" : ""} ${noneKept ? "none-kept" : ""}" data-group="${g.id}">
       <div class="group-head">
         <h3>${esc(when(first.taken))}</h3><span class="meta">${g.items.length}장</span>
-        <span class="status">${g.resolved ? `${kept}장 남김 · ${g.items.length - kept}장 삭제` : "고르는 중"}</span>
+        <span class="status">${status}</span>
         <span class="spacer"></span>
         <button class="btn small" data-act="recommended" title="가장 선명한 사진 한 장만 남깁니다">추천 사진만 남기기</button>
         <button class="btn small" data-act="keep_all">모두 남기기</button>
+        <button class="btn small" data-act="delete_all" title="이 묶음의 사진을 한 장도 남기지 않습니다">모두 삭제</button>
         ${g.resolved ? `<button class="btn small ghost" data-act="reset">다시 고르기</button>` : ""}
       </div>
       <div class="gphotos">${g.items.map((it) => gphotoHtml(g, it)).join("")}</div>
@@ -473,7 +476,7 @@
           <select class="select" id="sim-level">${Object.entries(S.options.sim_levels).map(([k, v]) => `<option value="${k}" ${st.settings.sim_level === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
         <button class="btn small" id="sim-all" ${c.groups_unresolved ? "" : "disabled"}>남은 묶음 모두 추천대로</button>
       </div>
-      <p class="hint"><b>남길 사진을 누르세요.</b> 나머지는 삭제 예정이 됩니다. <b>더 남기고 싶은 사진도 누르면 함께 남고</b>, 남긴 사진을 다시 누르면 삭제 예정으로 바뀝니다. ⤢ 를 누르면 크게 보면서 ← → 로 비교할 수 있습니다.</p>
+      <p class="hint"><b>남길 사진을 누르세요.</b> 나머지는 삭제 예정이 됩니다. <b>누를 때마다 남김/삭제가 바뀌므로</b> 여러 장을 남기거나 모두 지울 수도 있습니다. ⤢ 를 누르면 크게 보면서 ← → 로 비교할 수 있습니다.</p>
       <div id="sim-list"></div>`;
     const list = pane.querySelector("#sim-list");
     if (!G.groups.length) {
@@ -517,16 +520,16 @@
       }
       // 누를 때마다 그 사진의 남김/삭제가 바뀐다. 아직 고르지 않은 묶음에서는 처음 누른 사진만 남는다.
       // ⌘(또는 Ctrl)을 누른 채 클릭하면 여러 장을 남겼더라도 그 사진 한 장만 남긴다.
+      // 마지막으로 남긴 사진까지 빼면 그 묶음은 한 장도 남기지 않는다(모두 삭제).
       let keep;
       if (e.metaKey || e.ctrlKey) {
         keep = [id];
       } else {
         const current = new Set(keptIds(g));
         if (current.has(id)) current.delete(id); else current.add(id);
-        if (!current.size) return toast("묶음에서 적어도 한 장은 남겨야 합니다. 다른 사진을 먼저 남긴 뒤 이 사진을 눌러 주세요.", true);
         keep = [...current];
       }
-      applyGroup(g, { action: "keep", keep }).catch(fail);
+      applyGroup(g, keep.length ? { action: "keep", keep } : { action: "delete_all" }).catch(fail);
     };
     pane.querySelectorAll("[data-filter]").forEach((b) => { b.onclick = () => { G.filter = b.dataset.filter; switchTab("sim"); }; });
     pane.querySelector("#sim-level").onchange = async (e) => {
@@ -880,11 +883,13 @@
 
     pane.querySelector("#fin-delete").onclick = async (e) => {
       const n = F.total;
+      const whole = S.status.counts.groups_none_kept || 0;  // 한 장도 남기지 않는 비슷한 사진 묶음
+      const wholeNote = whole ? `<p><b>비슷한 사진 ${num(whole)}묶음은 한 장도 남기지 않고 모두 지웁니다.</b> 의도한 것이 아니라면 ‘비슷한 사진’ 탭에서 남길 사진을 골라 주세요.</p>` : "";
       const ok = await dialog({
         title: `사진 ${num(n)}장을 삭제할까요?`,
-        html: isPhotos
+        html: wholeNote + (isPhotos
           ? "<ul><li>사진 앱의 ‘최근 삭제된 항목’으로 이동합니다 (30일 보관).</li><li>iCloud 사진을 쓰고 있다면 <b>아이폰에서도 지워집니다.</b></li><li>이어서 macOS가 한 번 더 확인 창을 띄웁니다.</li></ul>"
-          : "<ul><li>맥의 휴지통으로 이동합니다.</li><li>라이브 포토의 짝 영상(.MOV)도 함께 이동합니다.</li><li>휴지통에서 ‘되돌려 놓기’로 복구할 수 있습니다.</li></ul>",
+          : "<ul><li>맥의 휴지통으로 이동합니다.</li><li>라이브 포토의 짝 영상(.MOV)도 함께 이동합니다.</li><li>휴지통에서 ‘되돌려 놓기’로 복구할 수 있습니다.</li></ul>"),
         confirm: `${num(n)}장 삭제`, danger: true,
       });
       if (!ok) return;
@@ -1046,10 +1051,6 @@
         return drawLightbox();
       }
       if (action === "keep" || action === "delete") {
-        if (action === "delete" && LB.ctx.group) {
-          const others = LB.ctx.group.items.filter((i) => i.id !== it.id && !(i.explicit && i.state === "delete"));
-          if (!others.length) return toast("묶음에서 적어도 한 장은 남겨야 합니다.", true);
-        }
         await setDecision([it], action);
         LB.changed = true;
         if (LB.ctx.onChange && !LB.ctx.deferChange) LB.ctx.onChange(it);

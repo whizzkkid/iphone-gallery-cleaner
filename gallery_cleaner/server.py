@@ -404,7 +404,7 @@ class Handler(BaseHTTPRequestHandler):
         _, library = self.app.need()
         group_id = int(body.get("group") or 0)
         if not library.resolve_group(group_id, str(body.get("action") or "keep"), body.get("keep")):
-            raise ApiError("묶음에서 적어도 한 장은 남겨야 합니다.")
+            raise ApiError("이 묶음의 사진을 찾을 수 없습니다. ‘다시 스캔’을 눌러 주세요.")
         with library.lock:
             group = next((g for g in library.groups if g["id"] == group_id), None)
             return {"group": library.group_json(group) if group else None, "counts": library.counts()}
