@@ -168,6 +168,8 @@ class App:
                     "years": library.year_plan(self.scanner.with_ai),
                     "speed": dict(self.scanner.speed),
                     "with_ai": self.scanner.with_ai,
+                    # 목록을 끝까지 읽지 않았으면: 마지막으로 읽던 해는 일부만 들어 있다
+                    "partial_year": getattr(self.source, "reading_year", "") if self.source.partial else "",
                 }
         return out
 
@@ -409,6 +411,14 @@ class Handler(BaseHTTPRequestHandler):
         """연도를 고르지 않고 지금까지의 결과를 본다."""
         self.app.need()
         self.app.scanner.skip()
+        return self.app.status()
+
+    def api_post_scan_list_stop(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """목록을 읽는 중이면 여기까지만 읽고 연도 고르기로 넘어간다. (목록이 느린 iCloud)"""
+        source, _ = self.app.need()
+        snap = self.app.scanner.snapshot()
+        if snap["state"] == "running" and snap["phase"] == "list" and source.can_stop_list:
+            source.stop_list()
         return self.app.status()
 
     def api_post_scan_cancel(self, body: Dict[str, Any]) -> Dict[str, Any]:

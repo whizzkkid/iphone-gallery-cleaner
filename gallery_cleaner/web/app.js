@@ -301,7 +301,17 @@
       <p class="numbers" id="scan-numbers"></p>
       <p class="note" id="scan-warning"></p>
       <button class="btn" id="scan-cancel">중지</button>
+      <div class="listing" id="scan-listing" hidden>
+        <p class="note" id="scan-listing-note"></p>
+        <div class="ly-rows" id="scan-listing-rows"></div>
+        <button class="btn" id="scan-list-stop" hidden>여기까지만 읽고 연도 고르기</button>
+        <p class="note" id="scan-list-stop-note" hidden>필요한 해가 다 읽혔으면 여기서 멈추고 바로 시작할 수 있습니다. 나머지 목록은 나중에 ‘연도 선택 · 다시 스캔’으로 읽습니다.</p>
+      </div>
     </div>`));
+    document.getElementById("scan-list-stop").onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try { await api("scan/list-stop", {}); toast("읽은 데까지만으로 연도별 사진 수와 예상 시간을 계산합니다."); } catch (err) { e.currentTarget.disabled = false; fail(err); }
+    };
     document.getElementById("scan-cancel").onclick = async () => {
       try { await api("scan/cancel", {}); toast("지금까지 분석한 사진으로 결과를 보여 드립니다."); } catch (e) { fail(e); }
     };
@@ -315,9 +325,16 @@
     const numbers = document.getElementById("scan-numbers");
     let text = "", pct = null, detail = "";
     const preparing = sc.job === "prepare";
-    document.getElementById("scan-title").textContent = preparing ? "사진 목록을 준비하는 중입니다" : "사진을 살펴보는 중입니다";
-    document.getElementById("scan-cancel").hidden = preparing;  // 준비 단계는 짧고, 끝나면 연도를 고른다
-    if (sc.phase === "list") { text = "사진 목록을 읽는 중…"; detail = sc.done ? `${num(sc.done)}장 찾음` : ""; }
+    const cloud = (S.status.source || {}).kind === "icloud";
+    document.getElementById("scan-title").textContent = preparing ? (cloud && sc.phase === "list" ? "iCloud에서 사진 목록을 받는 중입니다" : "사진 목록을 준비하는 중입니다") : "사진을 살펴보는 중입니다";
+    document.getElementById("scan-cancel").hidden = preparing;  // 준비 단계가 끝나면 연도를 고른다
+    if (sc.phase === "list") {
+      text = cloud ? "연도별 사진 수와 예상 시간을 보여 드리려고 목록을 먼저 읽습니다…" : "사진 목록을 읽는 중…";
+      if (sc.total) {   // 전체 개수를 아는 소스 (iCloud): 얼마나 읽었는지와 남은 시간
+        pct = sc.done / sc.total;
+        detail = `전체 ${num(sc.total)}개 중 ${num(sc.done)}개 읽음` + (sc.eta != null ? ` · ${duration(sc.eta)}` : "");
+      } else detail = sc.done ? `${num(sc.done)}장 찾음` : "";
+    }
     else if (sc.phase === "dates") {
       text = "찍은 날짜를 읽는 중… (연도별로 나누려고)";
       pct = sc.total ? sc.done / sc.total : null;
@@ -338,6 +355,23 @@
     bar.classList.toggle("indeterminate", pct == null);
     bar.firstElementChild.style.width = pct == null ? "" : Math.round(pct * 100) + "%";
     document.getElementById("scan-warning").textContent = sc.warning || "";
+    // 목록을 나눠 받는 동안(iCloud): 지금까지 읽은 연도별 사진 수
+    const box = document.getElementById("scan-listing");
+    const li = sc.phase === "list" ? sc.listing : null;
+    box.hidden = !li;
+    if (li) {
+      document.getElementById("scan-listing-note").innerHTML = "iCloud는 목록을 100장씩 나눠 주므로 사진이 많으면 몇 분 걸립니다. 지금은 <b>목록만 읽고 있으며</b> 사진을 분석하거나 바꾸지 않습니다. 다 읽으면 연도를 고르는 화면이 나옵니다.";
+      document.getElementById("scan-listing-rows").innerHTML = li.years.length
+        ? li.years.map((y) => `<div class="ly ${y.key === li.reading ? "reading" : ""}">
+            <b>${y.key === "none" ? "날짜 없음" : `${esc(y.key)}년`}</b>
+            <span>${num(y.count)}장${y.key === li.reading ? " · 읽는 중…" : ""}</span>
+            <small>${li.sec ? (estimate(y.count * li.sec) || "") : ""}</small>
+          </div>`).join("")
+        : `<p class="note">곧 연도별 사진 수가 나타납니다…</p>`;
+      const canStop = !!(li.can_stop && li.years.length);
+      document.getElementById("scan-list-stop").hidden = !canStop;
+      document.getElementById("scan-list-stop-note").hidden = !canStop;
+    }
   }
 
   // ---------- 연도 고르기 ----------
@@ -375,7 +409,7 @@
       <div class="years" id="yr-list">
         ${years.map((y) => `<label class="year ${y.pending ? "" : "finished"}">
           <input type="checkbox" data-year="${esc(y.key)}" ${y.pending ? "" : "disabled"} ${checked.has(y.key) ? "checked" : ""}>
-          <span class="yr-name">${label(y)}</span>
+          <span class="yr-name">${label(y)}${plan.partial_year && y.key === plan.partial_year ? `<small class="yr-part">일부만 읽음</small>` : ""}</span>
           <span class="yr-count">${y.pending ? `${num(y.pending)}장` : `${num(y.total)}장`}${y.pending && y.pending < y.total ? `<small>전체 ${num(y.total)}장 중 남은 사진</small>` : ""}</span>
           <span class="yr-bar"><i style="width:${y.pending ? Math.max(2, Math.round((y.pending / most) * 100)) : 0}%"></i></span>
           <span class="yr-time">${y.pending ? (estimate(y.pending * sec) || "곧 끝남") : "살펴봄 ✓"}</span>

@@ -273,6 +273,16 @@ def _stamp(value: Any) -> Optional[float]:
     return ts if ts > 86400 * 366 else None   # 날짜가 없으면 1970년으로 온다
 
 
+def _year(stamp: Optional[float]) -> str:
+    """연도 고르기에 쓰는 것과 같은 방식의 연도 (이 컴퓨터의 시간대). 날짜를 모르면 'none'."""
+    if not stamp:
+        return "none"
+    try:
+        return str(time.localtime(float(stamp)).tm_year)
+    except (OverflowError, OSError, ValueError):
+        return "none"
+
+
 def _field(asset: Any, name: str) -> Any:
     """pyicloud 가 속성으로 주지 않는 값(즐겨찾기, 연속 촬영 등)을 원래 기록에서 읽는다."""
     try:
@@ -308,12 +318,19 @@ class ICloudSource(Source):
     workers = 4
     albums = True
     can_reveal = False
+    can_stop_list = True
 
     def __init__(self, login: Login) -> None:
         self.login = login
         self.apple_id = login.apple_id
         self.api = login.api
         self.partial = False       # 목록을 끝까지 받지 못했으면 참 (없어진 사진으로 치지 않는다)
+        self.stopped_early = False  # 사용자가 목록 읽기를 중간에 멈췄으면 참
+        self.expected = 0          # iCloud가 알려 준 전체 개수 (사진 + 동영상)
+        self.seen = 0              # 지금까지 읽은 개수 (사진 + 동영상)
+        self.tally: Dict[str, int] = {}   # 지금까지 읽은 사진의 연도별 수 {"2025": 640, ...}
+        self.reading_year = ""     # 방금 읽은 사진의 연도
+        self._stop_list = False
         self.videos = 0
         self._service: Any = None
         self._assets: Dict[str, Any] = {}
@@ -353,10 +370,23 @@ class ICloudSource(Source):
                 raise
 
     # ---------- 목록 ----------
+    def stop_list(self) -> None:
+        self._stop_list = True
+
     def list(self, progress: Optional[Callable[[int], None]] = None) -> List[Entry]:
+        """보관함의 사진 목록. 100장씩 나눠 받으므로 사진이 많으면 몇 분 걸린다.
+
+        읽는 동안 expected(전체 개수), seen(읽은 개수), tally(연도별 사진 수)를 채우고
+        progress(읽은 개수)로 알린다. stop_list() 가 불리면 읽은 데까지만 돌려준다.
+        """
         entries: List[Entry] = []
         assets: Dict[str, Any] = {}
         self.videos = 0
+        self.expected = self.seen = 0
+        self.tally = {}
+        self.reading_year = ""
+        self.stopped_early = False
+        self._stop_list = False
         seen = 0
         try:
             album = self.photos().all
@@ -364,7 +394,11 @@ class ICloudSource(Source):
                 expected = int(len(album))
             except Exception:
                 expected = 0
+            self.expected = expected
+            if progress:
+                progress(0)              # 전체 개수를 바로 알린다
             ids: set = set()
+            tally: Dict[str, int] = {}
 
             def take(asset: Any) -> None:
                 nonlocal seen
@@ -373,6 +407,10 @@ class ICloudSource(Source):
                     return
                 ids.add(key)
                 seen += 1
+                self.seen = seen
+                if progress and seen % 20 == 0:
+                    self.tally = dict(tally)
+                    progress(seen)
                 if not _is_image(asset):
                     self.videos += 1
                     return
@@ -387,12 +425,15 @@ class ICloudSource(Source):
                 entry.burst = str(_field(asset, "burstId") or "")
                 entries.append(entry)
                 assets[key] = asset
-                if progress and seen % 100 == 0:
-                    progress(len(entries))
+                year = _year(entry.taken or entry.mtime)
+                tally[year] = tally.get(year, 0) + 1
+                self.reading_year = year
 
             for asset in album:
                 take(asset)
-            if expected and seen < expected:
+                if self._stop_list:
+                    break
+            if expected and seen < expected and not self._stop_list:
                 self._rest(album, expected, lambda: seen, take)
         except SourceError:
             raise
@@ -401,12 +442,13 @@ class ICloudSource(Source):
                 raise SourceError(_EXPIRED)
             raise SourceError(explain(exc))
         # 목록을 읽는 동안 사진이 한두 장 늘거나 줄 수 있으므로 조금의 차이는 봐준다
-        self.partial = bool(expected and expected - seen > max(2, expected // 500))
-        self.expected, self.seen = expected, seen
+        self.stopped_early = bool(self._stop_list and expected and seen < expected)
+        self.partial = self.stopped_early or bool(expected and expected - seen > max(2, expected // 500))
+        self.expected, self.seen, self.tally = expected, seen, tally
         with self._lock:
             self._assets = assets
         if progress:
-            progress(len(entries))
+            progress(seen)
         return entries
 
     def _rest(self, album: Any, expected: int, count: Callable[[], int], take: Callable[[Any], None]) -> None:
@@ -426,7 +468,7 @@ class ICloudSource(Source):
             size = 100
         offset = expected - 1 - count()      # 새 사진부터 내려오므로, 남은 것은 이 순번 아래에 있다
         empty = 0
-        while offset >= 0 and count() < expected and empty < 3:
+        while offset >= 0 and count() < expected and empty < 3 and not self._stop_list:
             try:
                 page = self._call(lambda: list(fetch(offset, direction, size)))
             except SourceStopped:

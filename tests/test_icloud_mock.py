@@ -232,6 +232,34 @@ def test_list_continues_after_a_short_page(world):
     assert len([r for r in world.requests if r[0] == "page"]) == 10     # 37장 ÷ 4장 = 10번
 
 
+def test_list_reports_total_and_years_and_can_stop_early(world):
+    """목록을 읽는 동안 전체 개수와 연도별 수를 알리고, 중간에 멈추면 읽은 데까지만 돌려준다."""
+    world.page_size = 4
+    for n in range(60):
+        world.add("Y%02d" % n, "IMG_2%03d.JPG" % n, None, local(2022 if n < 25 else 2021, 6, 1) + n)
+    source = signed_in(world)
+    assert source.can_stop_list
+    calls = []
+
+    def progress(count):
+        calls.append((count, source.expected, dict(source.tally)))
+        if count >= 20:
+            source.stop_list()
+
+    entries = source.list(progress)
+    assert calls[0] == (0, 67, {})                        # 읽기 전에 전체 개수부터
+    assert [c[0] for c in calls] == [0, 20, 20]           # 20개에서 멈춤
+    assert len(entries) == 19 and source.videos == 1 and (source.expected, source.seen) == (67, 20)
+    assert source.partial and source.stopped_early
+    assert source.tally == {"2023": 2, "2024": 4, "2022": 13} and source.reading_year == "2022"
+    assert len([r for r in world.requests if r[0] == "page"]) == 5      # 멈춘 뒤에는 더 받지 않는다
+
+    # 멈추지 않으면 끝까지 읽고, 연도별 수가 다 찬다
+    entries = source.list()
+    assert len(entries) == 66 and not source.partial and not source.stopped_early
+    assert source.tally == {"2023": 2, "2024": 4, "2022": 25, "2021": 35}
+
+
 def test_photos_service_errors_are_explained(world):
     source = signed_in(world)
     world.photos_error = fake_icloud.PyiCloudServiceNotActivatedException("iCloud Photo Library not finished indexing. Please try again in a few minutes.")
@@ -385,6 +413,44 @@ def test_api_login_code_scan_and_logout(api, world, tmp_path):
         if path.is_file():
             data = path.read_bytes()
             assert PASSWORD.encode() not in data and APPLE_ID.encode() not in data, path
+
+
+def test_api_shows_list_progress_and_stops_the_list_early(api, world):
+    world.page_size = 5
+    world.page_delay = 0.2
+    for n in range(60):
+        world.add("Y%02d" % n, "IMG_2%03d.JPG" % n, make_photo(40 + n % 3, (320, 240)), local(2022 if n < 25 else 2021, 6, 1) + n)
+    api.call("icloud/login", {"apple_id": APPLE_ID, "password": PASSWORD})
+    api.call("icloud/verify", {"code": world.code})
+    for _ in range(200):                                   # 목록을 읽는 동안의 화면 정보
+        scan = api.call("status")["scan"]
+        if scan["phase"] == "list" and scan["done"] >= 20:
+            break
+        time.sleep(0.05)
+    assert scan["state"] == "running" and scan["job"] == "prepare" and scan["total"] == 67
+    listing = scan["listing"]
+    assert listing["can_stop"] and listing["reading"] and listing["sec"] is None
+    assert [row["key"] for row in listing["years"]][:2] == ["2024", "2023"] and sum(row["count"] for row in listing["years"]) <= 20
+
+    api.call("scan/list-stop", {})
+    status = api.settle()
+    assert status["scan"]["state"] == "choose" and "읽고 멈췄습니다" in status["scan"]["warning"]
+    read = sum(row["total"] for row in status["plan"]["years"])
+    assert 19 <= read < 66 and status["plan"]["partial_year"] in ("2022", "2021")
+    assert status["scan"]["listing"] is None
+
+    # 읽은 해만 먼저 살펴본 뒤, 목록을 다시 끝까지 읽으면 나머지가 나온다 (살펴본 것은 그대로)
+    api.call("scan", {"years": ["2024", "2023"]})
+    status = api.settle()
+    assert status["counts"]["total"] == 5
+    world.page_delay = 0.0
+    api.call("scan/prepare", {})
+    status = api.settle()
+    plan = {row["key"]: (row["total"], row["pending"]) for row in status["plan"]["years"]}
+    # 2024년의 1장은 받을 수 없던 파일이라 다음에 다시 시도할 사진으로 남는다
+    assert plan == {"2024": (4, 1), "2023": (2, 0), "2022": (25, 25), "2021": (35, 35)}
+    assert status["plan"]["partial_year"] == "" and status["scan"]["warning"] == ""
+    assert status["counts"]["total"] == 5
 
 
 def test_api_cancelled_login_leaves_nothing_behind(api, world):

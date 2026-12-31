@@ -133,6 +133,8 @@ class Album:
         """순번 index 부터 아래로 page_size 장. (순번은 오래된 사진이 0)"""
         self.world.requests.append(("page", self.name, index))
         self.world.check()
+        if self.world.page_delay:
+            time.sleep(self.world.page_delay)
         rows = self._list()
         start = len(rows) - 1 - index
         if self.world.truncate_list is not None and start >= self.world.truncate_list:
@@ -213,6 +215,7 @@ class World:
         self.short_page = None      # (시작 위치, 장수): 그 위치의 요청 한 번만 적게 돌려준다
         self.page_size = 100
         self.delay = 0.0            # 삭제 한 번에 걸리는 시간 (진행 표시를 눈으로 볼 때)
+        self.page_delay = 0.0       # 목록 한 쪽을 받는 데 걸리는 시간
         self.fail_next = []         # 다음 요청들에서 차례로 던질 오류
         self.fail_always = None     # 모든 요청에서 던질 오류 (로그인 만료 등)
         self.photos_error = None    # api.photos 에서 던질 오류

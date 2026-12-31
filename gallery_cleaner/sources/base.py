@@ -45,6 +45,10 @@ class Source:
     albums = False       # 분류를 폴더가 아니라 앨범으로 만드는 소스인지
     partial = False      # 방금 읽은 목록이 전부가 아닐 수 있으면 참 (목록에 없는 사진을 없어진 것으로 치지 않는다)
     progress: Optional[Callable[[int, int], None]] = None   # 오래 걸리는 삭제·앨범 작업의 진행 (끝낸 수, 전체 수)
+    can_stop_list = False   # 목록 읽기를 중간에 멈추고 읽은 데까지만 쓸 수 있는 소스인지 (목록이 느린 iCloud)
+
+    def stop_list(self) -> None:
+        """읽고 있는 목록을 여기까지만 읽는다. (can_stop_list 가 참인 소스만)"""
 
     @property
     def id(self) -> str:  # 작업 폴더를 구분하는 고유 문자열
