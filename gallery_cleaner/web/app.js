@@ -50,6 +50,15 @@
     return `약 ${Math.floor(sec / 3600)}시간 ${Math.round((sec % 3600) / 60)}분 남음`;
   }
 
+  // 예상 소요 시간 (스캔 전, 연도 고르기 화면)
+  function estimate(sec) {
+    if (!sec || sec <= 0) return "";
+    if (sec < 50) return "1분 미만";
+    if (sec < 3570) return `약 ${Math.max(1, Math.round(sec / 60))}분`;
+    const minutes = Math.round(sec / 60);
+    return minutes % 60 ? `약 ${Math.floor(minutes / 60)}시간 ${minutes % 60}분` : `약 ${minutes / 60}시간`;
+  }
+
   async function api(path, body) {
     const opts = { headers: { "X-Token": TOKEN } };
     if (body !== undefined) {
@@ -108,10 +117,12 @@
   async function refresh() {
     S.status = await api("status");
     const st = S.status;
-    const view = !st.source ? "welcome" : st.scan.state === "running" ? "scanning" : "main";
+    const view = !st.source ? "welcome" : st.scan.state === "running" ? "scanning" : st.scan.state === "choose" ? "choose" : "main";
     if (view !== S.view) {
+      const came = S.view;
       S.view = view;
       render();
+      if (came === "scanning" && view === "main" && st.scan.info) toast(st.scan.info);
     } else if (view === "scanning") {
       updateScanning();
     } else if (view === "main") {
@@ -125,6 +136,7 @@
     closeLightbox();
     if (S.view === "welcome") renderWelcome();
     else if (S.view === "scanning") renderScanning();
+    else if (S.view === "choose") renderChoose();
     else renderMain();
     window.scrollTo(0, 0);
   }
@@ -198,7 +210,7 @@
   function renderScanning() {
     app.innerHTML = "";
     app.appendChild(el(`<div class="scanning">
-      <h1>사진을 살펴보는 중입니다</h1>
+      <h1 id="scan-title"></h1>
       <p class="phase" id="scan-phase"></p>
       <div class="bar" id="scan-bar"><i></i></div>
       <p class="numbers" id="scan-numbers"></p>
@@ -217,8 +229,18 @@
     const bar = document.getElementById("scan-bar");
     const numbers = document.getElementById("scan-numbers");
     let text = "", pct = null, detail = "";
+    const preparing = sc.job === "prepare";
+    document.getElementById("scan-title").textContent = preparing ? "사진 목록을 준비하는 중입니다" : "사진을 살펴보는 중입니다";
+    document.getElementById("scan-cancel").hidden = preparing;  // 준비 단계는 짧고, 끝나면 연도를 고른다
     if (sc.phase === "list") { text = "사진 목록을 읽는 중…"; detail = sc.done ? `${num(sc.done)}장 찾음` : ""; }
-    else if (sc.phase === "model") {
+    else if (sc.phase === "dates") {
+      text = "찍은 날짜를 읽는 중… (연도별로 나누려고)";
+      pct = sc.total ? sc.done / sc.total : null;
+      detail = `${num(sc.done)} / ${num(sc.total)}장`;
+    } else if (sc.phase === "speed") {
+      text = "이 컴퓨터에서 얼마나 걸릴지 재는 중…";
+      detail = "사진 몇 장을 미리 분석해 봅니다";
+    } else if (sc.phase === "model") {
       text = "AI 모델을 준비하는 중… (처음 한 번만)";
       if (sc.total && sc.done) { pct = sc.done / sc.total; detail = `${bytes(sc.done)} / ${bytes(sc.total)}`; }
     } else if (sc.phase === "analyze") {
@@ -231,6 +253,81 @@
     bar.classList.toggle("indeterminate", pct == null);
     bar.firstElementChild.style.width = pct == null ? "" : Math.round(pct * 100) + "%";
     document.getElementById("scan-warning").textContent = sc.warning || "";
+  }
+
+  // ---------- 연도 고르기 ----------
+  function renderChoose() {
+    const st = S.status;
+    const plan = st.plan || { years: [], speed: {} };
+    const sec = Number(plan.speed.sec) || 0;
+    const years = plan.years;
+    const total = years.reduce((n, y) => n + y.total, 0);
+    const pending = years.reduce((n, y) => n + y.pending, 0);
+    const seen = (st.counts || {}).total || 0;
+    const most = Math.max(1, ...years.map((y) => y.pending));
+    const label = (y) => (y.key === "none" ? "날짜 없음" : `${y.key}년`);
+    // 처음 고른 상태: 전부 해도 금방이면 전체, 오래 걸리면 가장 최근 연도만
+    const todo = years.filter((y) => y.pending);
+    const quick = pending * sec <= 180;
+    const first = todo.find((y) => y.key !== "none") || todo[0];
+    const checked = new Set(todo.filter((y) => quick || y === first).map((y) => y.key));
+    const basis = plan.speed.basis === "scan"
+      ? `예상 시간은 이 컴퓨터에서 <b>지난번 스캔에 실제로 걸린 속도</b>(사진 1장에 약 ${sec.toFixed(2)}초)로 계산했습니다.`
+      : plan.speed.basis === "sample"
+        ? `예상 시간은 방금 사진 ${num(plan.speed.n)}장을 <b>미리 분석해서 잰 속도</b>(사진 1장에 약 ${sec.toFixed(2)}초)로 계산했습니다. 실제로는 조금 다를 수 있습니다.`
+        : "예상 시간은 어림값입니다. 스캔을 시작하면 실제 속도로 남은 시간을 보여 줍니다.";
+    app.innerHTML = "";
+    const root = el(`<div class="choose">
+      <h1>어느 해의 사진을 살펴볼까요?</h1>
+      <p class="lead">사진 <b>${num(total)}장</b>을 찾았습니다${seen ? ` (이미 살펴본 사진 ${num(seen)}장)` : ""}. 한꺼번에 하면 오래 걸릴 수 있으니 <b>연도를 골라서</b> 살펴보세요. 고르지 않은 연도는 나중에 이어서 할 수 있습니다.</p>
+      ${st.scan.warning ? `<div class="banner">⚠️ <span>${esc(st.scan.warning)}</span></div>` : ""}
+      <div class="year-tools">
+        <button class="btn small" id="yr-all">전체 선택</button>
+        <button class="btn small" id="yr-none">모두 해제</button>
+        <span class="spacer"></span>
+        <span class="note">전체: ${num(pending)}장 · ${estimate(pending * sec) || "곧 끝남"}</span>
+      </div>
+      <div class="years" id="yr-list">
+        ${years.map((y) => `<label class="year ${y.pending ? "" : "finished"}">
+          <input type="checkbox" data-year="${esc(y.key)}" ${y.pending ? "" : "disabled"} ${checked.has(y.key) ? "checked" : ""}>
+          <span class="yr-name">${label(y)}</span>
+          <span class="yr-count">${y.pending ? `${num(y.pending)}장` : `${num(y.total)}장`}${y.pending && y.pending < y.total ? `<small>전체 ${num(y.total)}장 중 남은 사진</small>` : ""}</span>
+          <span class="yr-bar"><i style="width:${y.pending ? Math.max(2, Math.round((y.pending / most) * 100)) : 0}%"></i></span>
+          <span class="yr-time">${y.pending ? (estimate(y.pending * sec) || "곧 끝남") : "살펴봄 ✓"}</span>
+        </label>`).join("")}
+      </div>
+      <div class="choose-foot">
+        <div class="sum" id="yr-sum"></div>
+        <span class="spacer"></span>
+        ${seen ? `<button class="btn ghost" id="yr-skip">지금까지의 결과 보기</button>` : `<button class="btn ghost" id="yr-close">다른 곳 정리하기</button>`}
+        <button class="btn primary big" id="yr-start">스캔 시작</button>
+      </div>
+      <p class="note">${basis}${plan.with_ai === false ? "" : " 사진 내용 분류(AI)까지 포함한 시간입니다."} 스캔하는 동안 이 창과 터미널을 닫지 마세요. 중간에 멈춰도 그때까지 살펴본 사진은 남습니다.</p>
+    </div>`);
+    app.appendChild(root);
+    const boxes = [...root.querySelectorAll("[data-year]")];
+    const sync = () => {
+      const picked = years.filter((y) => y.pending && boxes.find((b) => b.dataset.year === y.key).checked);
+      const count = picked.reduce((n, y) => n + y.pending, 0);
+      root.querySelector("#yr-sum").innerHTML = picked.length
+        ? `<b>${num(count)}장</b> 선택 · 예상 <b>${estimate(count * sec) || "곧 끝남"}</b>`
+        : "살펴볼 연도를 골라 주세요";
+      root.querySelector("#yr-start").disabled = !picked.length;
+      boxes.forEach((b) => b.closest(".year").classList.toggle("picked", b.checked));
+    };
+    boxes.forEach((b) => { b.onchange = sync; });
+    root.querySelector("#yr-all").onclick = () => { boxes.forEach((b) => { if (!b.disabled) b.checked = true; }); sync(); };
+    root.querySelector("#yr-none").onclick = () => { boxes.forEach((b) => { b.checked = false; }); sync(); };
+    root.querySelector("#yr-start").onclick = async (e) => {
+      e.currentTarget.disabled = true;
+      try { await api("scan", { years: boxes.filter((b) => b.checked && !b.disabled).map((b) => b.dataset.year) }); await refresh(); }
+      catch (err) { fail(err); sync(); }
+    };
+    const skip = root.querySelector("#yr-skip");
+    if (skip) skip.onclick = async () => { try { await api("scan/skip", {}); await refresh(); } catch (e) { fail(e); } };
+    const close = root.querySelector("#yr-close");
+    if (close) close.onclick = async () => { try { await api("close", {}); await refresh(); } catch (e) { fail(e); } };
+    sync();
   }
 
   // ---------- 본 화면 ----------
@@ -252,7 +349,7 @@
           <span class="source-chip" title="${esc(src.path || src.label)}">${src.kind === "photos" ? "📷" : "📁"} ${esc(src.kind === "photos" ? src.label : src.path)}</span>
           <span class="spacer"></span>
           <button class="btn small ghost" id="btn-errors" hidden></button>
-          <button class="btn small" id="btn-rescan" title="새로 추가된 사진을 찾아 분석합니다">다시 스캔</button>
+          <button class="btn small" id="btn-rescan" title="새로 추가된 사진을 찾고, 살펴볼 연도를 고릅니다">연도 선택 · 다시 스캔</button>
           <button class="btn small ghost" id="btn-close">다른 곳 정리하기</button>
         </div>
         <div class="tabs" role="tablist">
@@ -263,7 +360,9 @@
     </div>`);
     app.appendChild(root);
     root.querySelectorAll(".tab").forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
-    root.querySelector("#btn-rescan").onclick = async () => { try { await api("scan", {}); await refresh(); } catch (e) { fail(e); } };
+    const rescan = async () => { try { await api("scan/prepare", {}); await refresh(); } catch (e) { fail(e); } };
+    root.querySelector("#btn-rescan").onclick = rescan;
+    root.querySelector("#banner").onclick = (e) => { if (e.target.closest("[data-more-years]")) rescan(); };
     root.querySelector("#btn-close").onclick = async () => { try { await api("close", {}); S.tab = "bad"; await refresh(); } catch (e) { fail(e); } };
     root.querySelector("#btn-errors").onclick = showErrors;
     updateCounts();
@@ -292,7 +391,8 @@
       if (sc.state === "error") parts.push(`스캔 중 오류가 발생했습니다: ${esc(sc.message)}`);
       if (sc.warning) parts.push(esc(sc.warning));
       if (S.status.source && S.status.source.limited) parts.push("사진 앱에서 ‘선택한 사진만’ 접근하도록 허용되어 있어 일부 사진만 보입니다.");
-      banner.innerHTML = parts.length ? `<div class="banner">⚠️ <span>${parts.join("<br>")}</span></div>` : "";
+      banner.innerHTML = (parts.length ? `<div class="banner">⚠️ <span>${parts.join("<br>")}</span></div>` : "")
+        + (c.pending ? `<div class="banner info">🗓 <span>아직 살펴보지 않은 사진이 <b>${num(c.pending)}장</b> 있습니다. 여기에는 살펴본 사진만 보입니다.</span><span class="spacer"></span><button class="btn small" data-more-years>연도 골라서 더 살펴보기</button></div>` : "");
     }
   }
 
@@ -340,6 +440,7 @@
     const names = (S.options && S.options.reasons) || {};
     return (item.reasons || []).map((r) => `<span class="badge">${esc(names[r] || r)}</span>`).join("");
   }
+  const DELETE_BADGE = `<span class="badge del">삭제 예정</span>`;
   function cardHtml(item) {
     return `<div class="card ${item.state}" data-id="${item.id}" title="${esc(item.name)} · ${esc(when(item.taken))}">
       <img loading="lazy" decoding="async" src="${thumb(item.id)}" alt="">
@@ -580,12 +681,18 @@
         <img loading="lazy" decoding="async" src="${thumb(item.id)}" alt="">
         <button class="zoom" data-zoom title="크게 보기" aria-label="크게 보기">⤢</button>
         <span class="tick">✓</span>
-        ${item.state === "delete" ? `<div class="badges"><span class="badge">삭제 예정</span></div>` : ""}
+        <div class="badges">${item.state === "delete" ? DELETE_BADGE : ""}</div>
       </div>`;
     const options = (map, selected) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${selected === k ? "selected" : ""}>${esc(v)}</option>`).join("");
-    const hint = dim0 === "period"
-      ? "날짜가 맞지 않는 사진은 눌러서 선택한 뒤 아래에서 다른 기간으로 옮길 수 있습니다."
-      : "잘못 분류된 사진은 눌러서 선택한 뒤 아래에서 다른 분류로 옮길 수 있습니다.";
+    const hint = (dim0 === "period"
+      ? "사진을 눌러서 선택하면 아래에서 <b>다른 기간으로 옮기거나 삭제 예정으로</b> 표시할 수 있습니다."
+      : "사진을 눌러서 선택하면 아래에서 <b>다른 분류로 옮기거나 삭제 예정으로</b> 표시할 수 있습니다.")
+      + " 실제 삭제는 ‘정리 실행’ 탭에서 한 번 더 확인하고 합니다.";
+    const here = () => { // 지금 보고 있는 목록(분류 또는 그 안의 작은 분류)의 사진 수
+      const top = C.tree.nav.find((n) => n.key === C.k0);
+      const node = top && C.k1 ? top.sub.find((s) => s.key === C.k1) : top;
+      return node ? { label: node.label, count: node.count, del: node.count - node.keep } : { label: "", count: 0, del: 0 };
+    };
     pane.innerHTML = `${hasAi || !usesContent ? "" : `<div class="banner">ℹ️ <span>AI 모델 없이 스캔되어 스크린샷·셀카 외에는 ‘기타’로 분류되었습니다. 인터넷에 연결한 뒤 ‘다시 스캔’을 누르면 내용별로 분류합니다.</span></div>`}
       <div class="toolbar">
         <label class="field">분류 방법
@@ -607,6 +714,11 @@
             ${cur.sub.map((s) => `<button class="chip ${C.k1 === s.key ? "active" : ""}" data-k1="${esc(s.key)}">${s.icon} ${esc(s.label)} <b>${num(s.count)}</b></button>`).join("")}
           </div>` : ""}
           <p class="hint">${hint}</p>
+          ${C.items.length ? `<div class="cls-head">
+            <span id="cls-summary"></span><span class="spacer"></span>
+            <button class="btn small" id="cls-del-all" title="이 목록의 사진을 모두 삭제 예정으로 표시합니다">이 목록 모두 삭제 예정으로</button>
+            <button class="btn small ghost" id="cls-keep-all" title="이 목록의 사진을 모두 남깁니다">모두 남기기</button>
+          </div>` : ""}
           <div class="grid" id="cls-grid">${C.items.map(clsCard).join("")}</div>
           ${C.items.length ? "" : `<div class="empty"><h2>${tree.nav.some((n) => n.count) ? "여기에는 사진이 없습니다" : "분류할 사진이 없습니다"}</h2></div>`}
           <div id="cls-more"></div>
@@ -615,6 +727,9 @@
             <select id="sel-target">${tree.targets.filter((t) => t.key !== C.k0).map((t) => `<option value="${esc(t.key)}">${t.icon} ${esc(t.label)}</option>`).join("")}
               <option value="">↩︎ 자동 분류로 되돌리기</option></select>
             <button class="btn small" id="sel-move">이 ${DIM_WORD[dim0]}${dim0 === "period" ? "으" : ""}로 옮기기</button>
+            <span class="sep"></span>
+            <button class="btn small del" id="sel-delete">삭제 예정으로</button>
+            <button class="btn small" id="sel-keep">남기기</button>
             <button class="btn small" id="sel-clear">선택 해제</button>
           </div>
         </div>
@@ -633,18 +748,67 @@
       selbar.hidden = !C.selected.size;
       pane.querySelector("#sel-count").textContent = `${num(C.selected.size)}장 선택`;
     };
+    const summary = () => {
+      const node = pane.querySelector("#cls-summary");
+      if (!node) return;
+      const h = here();
+      node.innerHTML = `${esc(h.label)} <b>${num(h.count)}장</b>` + (h.del ? ` · <span class="del">삭제 예정 ${num(h.del)}장</span>` : "");
+      pane.querySelector("#cls-del-all").disabled = h.del === h.count;
+    };
+    const paint = (item) => { // 남김/삭제 표시를 카드에 반영
+      const card = grid.querySelector(`.card[data-id="${item.id}"]`);
+      if (!card) return;
+      card.classList.toggle("delete", item.state === "delete");
+      card.querySelector(".badges").innerHTML = item.state === "delete" ? DELETE_BADGE : "";
+    };
+    const recount = async () => { C.tree = await api("buckets"); summary(); };
+    summary();
     grid.onclick = (e) => {
       const card = e.target.closest(".card");
       if (!card) return;
       const id = Number(card.dataset.id);
-      if (e.target.closest("[data-zoom]")) return openLightbox(C.items, C.items.findIndex((i) => i.id === id), { onChange: () => {} });
+      if (e.target.closest("[data-zoom]")) return openLightbox(C.items, C.items.findIndex((i) => i.id === id), { onChange: (it) => { paint(it); recount().catch(fail); } });
       if (C.selected.has(id)) C.selected.delete(id); else C.selected.add(id);
       card.classList.toggle("selected", C.selected.has(id));
       syncSel();
     };
     pane.querySelectorAll("[data-k0]").forEach((b) => { b.onclick = () => { C.k0 = b.dataset.k0; C.k1 = ""; switchTab("cls"); }; });
     pane.querySelectorAll("[data-k1]").forEach((b) => { b.onclick = () => { C.k1 = b.dataset.k1; switchTab("cls"); }; });
-    pane.querySelector("#sel-clear").onclick = () => { C.selected.clear(); grid.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected")); syncSel(); };
+    const clearSel = () => { C.selected.clear(); grid.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected")); syncSel(); };
+    pane.querySelector("#sel-clear").onclick = clearSel;
+    const decideSelected = async (decision) => {
+      try {
+        const picked = C.items.filter((i) => C.selected.has(i.id));
+        await setDecision(picked, decision);
+        picked.forEach(paint);
+        clearSel();
+        await recount();
+        toast(decision === "delete"
+          ? `${num(picked.length)}장을 삭제 예정으로 표시했습니다. 실제 삭제는 ‘정리 실행’ 탭에서 합니다.`
+          : `${num(picked.length)}장을 남기기로 표시했습니다.`);
+      } catch (e) { fail(e); }
+    };
+    pane.querySelector("#sel-delete").onclick = () => decideSelected("delete");
+    pane.querySelector("#sel-keep").onclick = () => decideSelected("keep");
+    const decideAll = async (decision) => {
+      try {
+        const h = here();
+        if (decision === "delete" && !(await dialog({
+          title: `‘${h.label}’의 사진 ${num(h.count)}장을 모두 삭제 예정으로 표시할까요?`,
+          html: "<p>지금 바로 지워지지는 않습니다. ‘정리 실행’ 탭에서 한 번 더 확인한 뒤에 지웁니다. 남기고 싶은 사진은 다시 눌러서 ‘남기기’로 바꿀 수 있습니다.</p>",
+          confirm: "모두 삭제 예정으로", danger: true,
+        }))) return;
+        const r = await api("decide-bucket", { k0: C.k0, k1: C.k1, decision });
+        updateCounts(r.counts);
+        toast(decision === "delete" ? `${num(r.changed)}장을 삭제 예정으로 표시했습니다.` : `${num(r.changed)}장을 남기기로 표시했습니다.`);
+        switchTab("cls");
+      } catch (e) { fail(e); }
+    };
+    const delAll = pane.querySelector("#cls-del-all");
+    if (delAll) {
+      delAll.onclick = () => decideAll("delete");
+      pane.querySelector("#cls-keep-all").onclick = () => decideAll("keep");
+    }
     pane.querySelector("#sel-move").onclick = async () => {
       try {
         const target = pane.querySelector("#sel-target").value;

@@ -49,6 +49,10 @@ class Source:
         """(회전 보정된 RGB 이미지, 정보) — 정보는 imaging.open_image 와 같은 형식."""
         raise NotImplementedError
 
+    def quick_taken(self, key: str) -> Optional[float]:
+        """분석하기 전에 찍은 시각만 빠르게 알아낸다. 목록에서 이미 알려 주는 소스는 None."""
+        return None
+
     def delete(self, entries: Iterable[Tuple[str, List[str]]]) -> Dict[str, Any]:
         """(key, 짝 파일 목록)들을 휴지통으로. {"deleted": [key...], "failed": {key: 이유}, "note": str}"""
         raise NotImplementedError

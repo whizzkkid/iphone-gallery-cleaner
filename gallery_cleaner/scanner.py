@@ -1,4 +1,9 @@
-"""스캔: 사진 목록을 읽고, 한 장씩 분석하고, 분류하고, 비슷한 사진을 묶는다."""
+"""스캔: 사진 목록을 읽고, 한 장씩 분석하고, 분류하고, 비슷한 사진을 묶는다.
+
+두 단계로 나뉜다.
+  1. 준비(prepare): 목록을 읽고, 찍은 날짜와 분석 속도를 알아낸다. 끝나면 'choose' 상태로 멈춘다.
+  2. 스캔(start): 고른 연도의 사진만 분석한다. 나머지 연도는 나중에 이어서 할 수 있다.
+"""
 from __future__ import annotations
 
 import threading
@@ -14,6 +19,11 @@ from .store import Item
 
 THUMB_SIDE = 400
 _BATCH = 16
+SAMPLE = 12            # 속도를 재려고 미리 분석해 보는 사진 수
+_MIN_FOR_SAMPLE = 40   # 살펴볼 사진이 이보다 적으면 재지 않는다 (어차피 금방 끝난다)
+_MIN_FOR_SPEED = 20    # 이만큼은 분석해야 그 스캔의 속도를 다음 예상에 쓴다
+# 한 번도 재 보지 못했을 때 쓰는 어림값 (사진 1장에 걸리는 초)
+DEFAULT_SECONDS = {"folder": 0.25, "photos": 0.2, "icloud": 1.2}
 
 _encoder: Optional[clipmodel.ClipEncoder] = None
 _encoder_lock = threading.Lock()
@@ -44,13 +54,17 @@ def _friendly_error(exc: Exception) -> str:
 class Scanner:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.state = "idle"       # idle | running | done | error
-        self.phase = ""           # list | model | analyze | group
+        self.state = "idle"       # idle | running | choose(연도 고르기를 기다림) | done | error
+        self.job = ""             # prepare | scan
+        self.phase = ""           # list | dates | model | speed | analyze | group
         self.done = 0
         self.total = 0
         self.message = ""
         self.warning = ""
+        self.info = ""            # 끝났을 때 화면에 한 번 알려 줄 말
         self.failed = 0
+        self.with_ai = True       # AI 모델을 쓸 수 있는지 (준비 단계에서 정해진다)
+        self.speed: Dict[str, Any] = {}   # {"sec": 사진 1장에 걸리는 초, "basis": "scan"|"sample"|"default", "n": 표본 수}
         self.started = 0.0
         self.finished = 0.0
         self._analyze_started = 0.0
@@ -64,8 +78,8 @@ class Scanner:
                 rate = self.done / max(0.001, time.time() - self._analyze_started)
                 eta = int((self.total - self.done) / max(rate, 1e-6))
             return {
-                "state": self.state, "phase": self.phase, "done": self.done, "total": self.total,
-                "message": self.message, "warning": self.warning, "failed": self.failed, "eta": eta,
+                "state": self.state, "job": self.job, "phase": self.phase, "done": self.done, "total": self.total,
+                "message": self.message, "warning": self.warning, "info": self.info, "failed": self.failed, "eta": eta,
             }
 
     def running(self) -> bool:
@@ -74,15 +88,38 @@ class Scanner:
     def cancel(self) -> None:
         self._cancel = True
 
-    def start(self, library: Library, source: Source, use_ai: bool = True) -> bool:
+    def skip(self) -> None:
+        """연도를 고르지 않고 지금까지의 결과를 본다."""
+        with self.lock:
+            if self.state == "choose":
+                self.state = "done"
+
+    def _begin(self, job: str, phase: str) -> bool:
         with self.lock:
             if self.state == "running":
                 return False
-            self.state, self.phase, self.done, self.total = "running", "list", 0, 0
-            self.message, self.warning, self.failed = "", "", 0
+            self.state, self.job, self.phase, self.done, self.total = "running", job, phase, 0, 0
+            self.message, self.warning, self.info, self.failed = "", "", "", 0
             self.started = time.time()
             self._cancel = False
-        self._thread = threading.Thread(target=self._run, args=(library, source, use_ai), name="scanner", daemon=True)
+        return True
+
+    def prepare(self, library: Library, source: Source, use_ai: bool = True, then: Optional[List[str]] = None, auto: bool = False) -> bool:
+        """목록을 읽고 연도별 사진 수와 예상 시간을 준비한다. 끝나면 연도 고르기를 기다린다.
+
+        auto 가 참이면 기다리지 않고 then 에 적힌 연도(없으면 전체)를 바로 스캔한다.
+        """
+        if not self._begin("prepare", "list"):
+            return False
+        self._thread = threading.Thread(target=self._run_prepare, args=(library, source, use_ai, then, auto), name="scanner", daemon=True)
+        self._thread.start()
+        return True
+
+    def start(self, library: Library, source: Source, use_ai: bool = True, years: Optional[List[str]] = None, relist: bool = True) -> bool:
+        """사진을 분석한다. years 를 주면 그 연도('2024', 날짜 없음은 'none')의 사진만 분석한다."""
+        if not self._begin("scan", "list" if relist else "model"):
+            return False
+        self._thread = threading.Thread(target=self._run, args=(library, source, use_ai, years, relist), name="scanner", daemon=True)
         self._thread.start()
         return True
 
@@ -96,13 +133,126 @@ class Scanner:
             for key, value in kwargs.items():
                 setattr(self, key, value)
 
-    def _run(self, library: Library, source: Source, use_ai: bool) -> None:
+    def _run(self, library: Library, source: Source, use_ai: bool, years: Optional[List[str]] = None, relist: bool = True) -> None:
         try:
-            self._scan(library, source, use_ai)
+            self._scan(library, source, use_ai, years, relist)
             self._set(state="done", phase="", finished=time.time())
         except Exception as exc:
             traceback.print_exc()
             self._set(state="error", message=str(exc), finished=time.time())
+
+    def _run_prepare(self, library: Library, source: Source, use_ai: bool, then: Optional[List[str]], auto: bool) -> None:
+        try:
+            pending = self._prepare(library, source, use_ai)
+            if not pending:
+                with library.lock:
+                    library.invalidate()
+                    library.regroup()
+                self._set(state="done", phase="", finished=time.time(), info="새로 살펴볼 사진이 없습니다.")
+            elif auto:
+                self._set(job="scan")
+                self._scan(library, source, use_ai, then, False)
+                self._set(state="done", phase="", finished=time.time())
+            else:
+                self._set(state="choose", phase="", finished=time.time())
+        except Exception as exc:
+            traceback.print_exc()
+            self._set(state="error", message=str(exc), finished=time.time())
+
+    def _encoder(self, use_ai: bool) -> Optional[clipmodel.ClipEncoder]:
+        """AI 모델을 준비한다. 쓸 수 없으면 알림을 남기고 None."""
+        if not use_ai:
+            self._set(with_ai=False)
+            return None
+        self._set(phase="model", done=0, total=clipmodel.MODEL_SIZE)
+        try:
+            encoder = get_encoder(lambda done, total: self._set(done=done, total=total))
+            self._set(with_ai=True)
+            return encoder
+        except clipmodel.ModelUnavailable as exc:
+            note = "%s — AI 분류 없이 진행합니다. (흐림 판정과 비슷한 사진 묶기는 동작합니다)" % exc
+            if note not in self.warning:
+                self._set(warning=(self.warning + " " if self.warning else "") + note)
+            self._set(with_ai=False)
+            return None
+
+    def _prepare(self, library: Library, source: Source, use_ai: bool) -> int:
+        """목록 → 찍은 날짜 → AI 모델 → 속도 재기. 살펴볼 사진 수를 돌려준다."""
+        self._set(phase="list", done=0, total=0)
+        self._reconcile(library, source)
+        self._read_dates(library, source)
+        with library.lock:
+            if not any(library.needs_scan(it, use_ai) for it in library.items.values()):
+                self._set(with_ai=use_ai)
+                return 0
+        encoder = self._encoder(use_ai)
+        with library.lock:
+            pending = [it for it in library.items.values() if library.needs_scan(it, encoder is not None)]
+        if pending:
+            self._measure(library, source, encoder, pending)
+        return len(pending)
+
+    def _read_dates(self, library: Library, source: Source) -> None:
+        """폴더처럼 목록만으로는 찍은 날짜를 모르는 소스: 분석 전에 날짜만 먼저 읽는다 (연도별로 나누려고)."""
+        with library.lock:
+            todo = [it for it in library.items.values() if not it.gone and not it.ver and not it.taken and not it.dated]
+        if not todo or type(source).quick_taken is Source.quick_taken:
+            return
+        self._set(phase="dates", done=0, total=len(todo))
+        done = 0
+        with ThreadPoolExecutor(max_workers=max(2, source.workers), thread_name_prefix="dates") as pool:
+            for start in range(0, len(todo), 256):
+                chunk = todo[start:start + 256]
+                for item, taken in zip(chunk, pool.map(lambda it: source.quick_taken(it.key), chunk)):
+                    if taken:
+                        item.taken = float(taken)
+                    item.dated = True
+                library.store.save(chunk)
+                done += len(chunk)
+                self._set(done=done)
+                if self._cancel:
+                    break
+
+    def _measure(self, library: Library, source: Source, encoder: Optional[clipmodel.ClipEncoder], pending: List[Item]) -> None:
+        """사진 1장에 걸리는 시간을 알아낸다: 지난 스캔의 실제 속도 → 없으면 몇 장을 미리 분석해 본다."""
+        with_ai = encoder is not None
+        known = library.speed(with_ai)
+        if known:
+            self._set(speed={"sec": known, "basis": "scan"})
+            return
+        fallback = {"sec": DEFAULT_SECONDS.get(source.kind, 0.3), "basis": "default"}
+        if len(pending) < _MIN_FOR_SAMPLE:
+            self._set(speed=fallback)
+            return
+        ordered = sorted(pending, key=lambda it: (library.when(it) or 0.0, it.id))
+        step = max(1, len(ordered) // (SAMPLE + 1))
+        sample = ordered[::step][:SAMPLE + 1]
+        self._set(phase="speed", done=0, total=len(sample))
+
+        def one(item: Item) -> Optional[Dict[str, Any]]:
+            try:
+                return self._analyze_one(library, source, item, with_ai)
+            except Exception:
+                return None
+
+        first = one(sample[0])  # 처음 한 장은 준비 동작이 섞여 느리므로 재지 않는다
+        if first is not None and "pre" in first:
+            encoder.embed([first["pre"]])
+        self._set(done=1)
+        rest = sample[1:]
+        began = time.time()
+        with ThreadPoolExecutor(max_workers=max(1, source.workers), thread_name_prefix="speed") as pool:
+            results = list(pool.map(one, rest))
+        vectors = [r["pre"] for r in results if r is not None and "pre" in r]
+        if vectors and encoder is not None:
+            encoder.embed(vectors)
+        elapsed = time.time() - began
+        self._set(done=len(sample))
+        good = sum(1 for r in results if r is not None)
+        if good * 2 < len(rest):  # 거의 읽지 못했으면 잰 값이 의미가 없다
+            self._set(speed=fallback)
+        else:
+            self._set(speed={"sec": round(max(elapsed / len(rest), 0.001), 4), "basis": "sample", "n": len(rest)})
 
     def _reconcile(self, library: Library, source: Source) -> None:
         entries = source.list(lambda n: self._set(done=n))
@@ -192,22 +342,19 @@ class Scanner:
         item.err = ""
         item.ver = ANALYSIS_VERSION
 
-    def _scan(self, library: Library, source: Source, use_ai: bool) -> None:
-        self._set(phase="list", done=0, total=0)
-        self._reconcile(library, source)
+    def _scan(self, library: Library, source: Source, use_ai: bool, years: Optional[List[str]] = None, relist: bool = True) -> None:
+        if relist:
+            self._set(phase="list", done=0, total=0)
+            self._reconcile(library, source)
+            self._read_dates(library, source)
 
-        encoder = None
-        if use_ai:
-            self._set(phase="model", done=0, total=clipmodel.MODEL_SIZE)
-            try:
-                encoder = get_encoder(lambda done, total: self._set(done=done, total=total))
-            except clipmodel.ModelUnavailable as exc:
-                self._set(warning="%s — AI 분류 없이 진행합니다. (흐림 판정과 비슷한 사진 묶기는 동작합니다)" % exc)
+        encoder = self._encoder(use_ai)
+        wanted = None if years is None else {str(y) for y in years}
 
         with library.lock:
             todo = [
                 it for it in library.items.values()
-                if not it.gone and (it.ver != ANALYSIS_VERSION or it.err or (encoder is not None and it.emb is None))
+                if library.needs_scan(it, encoder is not None) and (wanted is None or library.year_key(it) in wanted)
             ]
         todo.sort(key=lambda it: it.id)
         self._set(phase="analyze", done=0, total=len(todo), failed=0, _analyze_started=time.time())
@@ -272,6 +419,9 @@ class Scanner:
         flush_vectors()
         flush_dirty()
         self._note_problems(source, done, failed, lowres)
+        if done >= _MIN_FOR_SPEED and failed * 2 < done:
+            # 이번에 실제로 걸린 시간을 적어 두면 다음 예상 시간이 정확해진다
+            library.set_speed(encoder is not None, (time.time() - self._analyze_started) / done)
 
         self._set(phase="group")
         with library.lock:
@@ -284,3 +434,5 @@ class Scanner:
             library.regroup()
         if self._cancel:
             self._set(warning=(self.warning + " " if self.warning else "") + "스캔을 중간에 멈췄습니다. 다시 스캔하면 이어서 진행합니다.")
+        elif wanted is not None and not todo:
+            self._set(info="고른 연도에는 새로 살펴볼 사진이 없습니다.")

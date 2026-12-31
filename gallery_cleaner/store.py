@@ -12,7 +12,7 @@ import numpy as np
 _FIELDS = (
     "name", "size", "mtime", "taken", "width", "height", "camera", "lens",
     "screenshot", "selfie", "live", "favorite", "burst", "sidecars",
-    "ver", "err", "q", "dhash", "content", "conf", "content2", "cat_manual", "per_manual", "decision", "gone", "dup",
+    "ver", "err", "q", "dhash", "content", "conf", "content2", "cat_manual", "per_manual", "decision", "gone", "dup", "dated",
 )
 
 
@@ -50,6 +50,7 @@ class Item:
         self.decision: Optional[str] = None    # 'keep' | 'delete' | None(자동)
         self.gone: bool = False                # 이미 삭제(휴지통 이동)됨
         self.dup: Optional[int] = None         # 같은 사진의 복사본 묶음 번호
+        self.dated: bool = False               # 분석 전에 찍은 날짜를 미리 읽어 봤는지 (폴더)
         self.emb: Optional[np.ndarray] = None
 
     def to_row(self) -> str:

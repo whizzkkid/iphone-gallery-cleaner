@@ -122,6 +122,7 @@ class App:
             "use_ai": self.use_ai,
             "source": None,
             "scan": self.scanner.snapshot(),
+            "plan": None,
             "busy": self.busy,
             "recent": self.recent(),
             "home": str(Path.home()),
@@ -135,7 +136,20 @@ class App:
             out["classify"] = library.scheme.settings()
             out["default_dest"] = actions.default_destination(self.source)
             out["can_undo"] = actions.can_undo(library)
+            if out["scan"]["state"] == "choose":
+                # 연도 고르기 화면: 연도별 사진 수와 사진 1장에 걸리는 시간
+                out["plan"] = {
+                    "years": library.year_plan(self.scanner.with_ai),
+                    "speed": dict(self.scanner.speed),
+                    "with_ai": self.scanner.with_ai,
+                }
         return out
+
+    def prepare(self, then: Optional[List[str]] = None, auto: bool = False) -> None:
+        source, library = self.need()
+        if self.busy:
+            raise ApiError("다른 작업이 진행 중입니다.", 409)
+        self.scanner.prepare(library, source, self.use_ai, then, auto)
 
 
 def _page(items: List[Any], query: Dict[str, List[str]], default_limit: int = 120) -> Tuple[List[Any], int, int]:
@@ -271,8 +285,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_post_open(self, body: Dict[str, Any]) -> Dict[str, Any]:
         self.app.open_source(str(body.get("kind", "")), str(body.get("path", "")), bool(body.get("recursive", True)))
         if body.get("scan", True):
-            source, library = self.app.need()
-            self.app.scanner.start(library, source, self.app.use_ai)
+            self.app.prepare()
         return self.app.status()
 
     def api_post_close(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -280,10 +293,28 @@ class Handler(BaseHTTPRequestHandler):
         return self.app.status()
 
     def api_post_scan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """고른 연도를 스캔한다. years 가 없으면 전체."""
         source, library = self.app.need()
         if self.app.busy:
             raise ApiError("다른 작업이 진행 중입니다.", 409)
-        self.app.scanner.start(library, source, self.app.use_ai)
+        years = body.get("years")
+        if years is not None:
+            if not isinstance(years, list) or not years:
+                raise ApiError("살펴볼 연도를 하나 이상 골라 주세요.")
+            years = [str(y) for y in years]
+        # 방금 목록을 읽고 연도를 고른 것이면 목록을 다시 읽지 않는다
+        self.app.scanner.start(library, source, self.app.use_ai, years, relist=self.app.scanner.state != "choose")
+        return self.app.status()
+
+    def api_post_scan_prepare(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """목록을 다시 읽고 연도 고르기 화면으로 간다 (‘다시 스캔’)."""
+        self.app.prepare()
+        return self.app.status()
+
+    def api_post_scan_skip(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """연도를 고르지 않고 지금까지의 결과를 본다."""
+        self.app.need()
+        self.app.scanner.skip()
         return self.app.status()
 
     def api_post_scan_cancel(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -390,6 +421,19 @@ class Handler(BaseHTTPRequestHandler):
         _, library = self.app.need()
         library.decide(body.get("ids") or [], body.get("decision"))
         return {"counts": library.counts()}
+
+    def api_post_decide_bucket(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """분류 탭: 지금 보고 있는 분류(또는 기간)의 사진을 한 번에 남기기/삭제 예정으로."""
+        _, library = self.app.need()
+        k0, k1 = str(body.get("k0") or ""), str(body.get("k1") or "")
+        if not k0:
+            raise ApiError("분류를 먼저 골라 주세요.")
+        if body.get("decision") not in ("keep", "delete"):
+            raise ApiError("알 수 없는 선택입니다.")
+        with library.lock:
+            ids = [it.id for it in library.items_in(k0, k1)]
+        changed = library.decide(ids, body.get("decision"))
+        return {"changed": changed, "counts": library.counts()}
 
     def api_post_decide_bad(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """잘못 찍힌 사진 전체(또는 한 사유)를 한 번에 남기기/삭제로."""
