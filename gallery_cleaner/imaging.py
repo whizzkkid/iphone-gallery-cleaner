@@ -106,6 +106,15 @@ def read_exif(im: Image.Image) -> Dict[str, Any]:
     return out
 
 
+def read_taken(path: str) -> Optional[float]:
+    """찍은 시각만 빠르게 읽는다 (이미지 본문은 풀지 않는다). 알 수 없으면 None."""
+    try:
+        with Image.open(path) as im:
+            return read_exif(im)["taken"]
+    except Exception:
+        return None
+
+
 def open_image(source: Any, max_side: int) -> Tuple[Image.Image, Dict[str, Any]]:
     """파일(경로 또는 바이트)을 열어 (RGB 이미지, 정보)를 돌려준다.
 

@@ -39,6 +39,43 @@ class Library:
         """분석이 끝났고 아직 지워지지 않은 사진들."""
         return [it for it in self.items.values() if not it.gone and it.ver and not it.err]
 
+    def needs_scan(self, item: Item, with_ai: bool = True) -> bool:
+        """아직 분석하지 않았거나, 읽지 못했거나, (AI를 쓰는데) AI 벡터가 없는 사진."""
+        if item.gone:
+            return False
+        return bool(item.ver != ANALYSIS_VERSION or item.err or (with_ai and item.emb is None))
+
+    def year_key(self, item: Item) -> str:
+        """스캔 범위를 고를 때 쓰는 연도. 예: '2024'. 날짜를 모르면 'none'."""
+        day = periods.to_date(self.when(item))
+        return str(day.year) if day else periods.NO_DATE
+
+    def year_plan(self, with_ai: bool = True) -> List[Dict[str, Any]]:
+        """연도별 사진 수와 아직 살펴보지 않은 사진 수 (최근 연도부터, 날짜 없는 사진은 맨 뒤)."""
+        with self.lock:
+            rows: Dict[str, Dict[str, Any]] = {}
+            for it in self.items.values():
+                if it.gone:
+                    continue
+                key = self.year_key(it)
+                row = rows.setdefault(key, {"key": key, "total": 0, "pending": 0, "failed": 0})
+                row["total"] += 1
+                if self.needs_scan(it, with_ai):
+                    row["pending"] += 1
+                if it.err:
+                    row["failed"] += 1
+        return sorted(rows.values(), key=lambda r: (r["key"] == periods.NO_DATE, -int(r["key"]) if r["key"].isdigit() else 0))
+
+    def speed(self, with_ai: bool = True) -> Optional[float]:
+        """지난 스캔에서 잰 속도(사진 1장에 걸린 초). 없으면 None."""
+        value = (self.store.get_meta("speed", {}) or {}).get("ai" if with_ai else "plain")
+        return float(value) if value else None
+
+    def set_speed(self, with_ai: bool, seconds: float) -> None:
+        saved = self.store.get_meta("speed", {}) or {}
+        saved["ai" if with_ai else "plain"] = round(float(seconds), 4)
+        self.store.set_meta("speed", saved)
+
     def add(self, key: str) -> Item:
         item = Item(key)
         self.store.insert(item)

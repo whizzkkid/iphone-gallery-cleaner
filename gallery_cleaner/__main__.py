@@ -35,6 +35,11 @@ def doctor() -> int:
     from . import clipmodel
 
     print("- AI 모델:", "준비됨" if clipmodel.is_downloaded() else "아직 없음 (처음 스캔할 때 약 335MB를 내려받습니다)")
+    from .sources import icloud
+
+    usable, why = icloud.available()
+    saved = icloud.remembered()
+    print("- iCloud 계정 로그인:", ("쓸 수 있음" + (" (저장된 로그인: %s)" % icloud.mask(saved) if saved else "")) if usable else "쓸 수 없음 → " + why)
     if clipmodel.is_downloaded():
         try:
             clipmodel.ClipEncoder()
@@ -203,6 +208,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0, help="포트 번호 (기본 8765)")
     parser.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않기")
     parser.add_argument("--no-ai", action="store_true", help="AI 모델 없이 실행 (내용 분류는 생략)")
+    parser.add_argument("--years", metavar="연도", help="--folder/--photos 와 함께: 고르는 화면 없이 바로 스캔할 연도. 예: 2025,2024 / 전체는 all")
     parser.add_argument("--download-originals", action="store_true",
                         help="사진 앱 보관함: 이 맥에 원본이 없는 사진은 iCloud에서 원본을 받아 분석 (시간·데이터가 많이 듦)")
     parser.add_argument("--version", action="version", version=__version__)
@@ -225,6 +231,13 @@ def main() -> int:
         except Exception:
             pass
 
+    years = None  # None = 전체
+    if args.years is not None and args.years.strip().lower() not in ("all", "전체"):
+        years = [part.strip() for part in args.years.replace(" ", ",").split(",") if part.strip()]
+        bad = [y for y in years if not (y.isdigit() and len(y) == 4) and y != "none"]
+        if bad or not years:
+            parser.error("--years 는 2025,2024 처럼 네 자리 연도를 쉼표로 적어 주세요. (전체: all, 날짜 없는 사진: none)")
+
     app = App()
     app.use_ai = not args.no_ai
     server = make_server(app, args.port)
@@ -233,7 +246,7 @@ def main() -> int:
     def open_now() -> None:
         try:
             app.open_source("photos" if args.photos else "folder", args.folder or "")
-            app.scanner.start(app.library, app.source, app.use_ai)
+            app.prepare(years, auto=args.years is not None)
         except Exception as exc:
             print("소스를 열 수 없습니다:", exc)
 

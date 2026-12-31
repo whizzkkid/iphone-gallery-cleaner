@@ -109,6 +109,9 @@ class FolderSource(Source):
     def open_image(self, key: str, max_side: int) -> Tuple[Image.Image, Dict[str, Any]]:
         return imaging.open_image(str(self.path(key)), max_side)
 
+    def quick_taken(self, key: str) -> Optional[float]:
+        return imaging.read_taken(str(self.path(key)))
+
     # ---------- 삭제 (휴지통으로) ----------
     def _trash(self, path: Path) -> str:
         """파일 하나를 휴지통으로. 휴지통을 못 쓰면 보관 폴더로 옮긴다. 방식 이름을 돌려준다."""
