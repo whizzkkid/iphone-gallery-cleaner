@@ -65,6 +65,8 @@ class Scanner:
         self.failed = 0
         self.with_ai = True       # AI 모델을 쓸 수 있는지 (준비 단계에서 정해진다)
         self.speed: Dict[str, Any] = {}   # {"sec": 사진 1장에 걸리는 초, "basis": "scan"|"sample"|"default", "n": 표본 수}
+        self.listing: Optional[Dict[str, Any]] = None   # 목록을 읽는 동안: 연도별로 지금까지 읽은 사진 수 등
+        self._list_started = 0.0
         self.started = 0.0
         self.finished = 0.0
         self._analyze_started = 0.0
@@ -77,9 +79,16 @@ class Scanner:
             if self.state == "running" and self.phase == "analyze" and self.done >= 8 and self.total > self.done:
                 rate = self.done / max(0.001, time.time() - self._analyze_started)
                 eta = int((self.total - self.done) / max(rate, 1e-6))
+            listing = None
+            if self.state == "running" and self.phase == "list":
+                listing = self.listing
+                if self.total > self.done >= 100:   # 목록을 나눠 받는 소스: 남은 시간
+                    rate = self.done / max(0.001, time.time() - self._list_started)
+                    eta = int((self.total - self.done) / max(rate, 1e-6))
             return {
                 "state": self.state, "job": self.job, "phase": self.phase, "done": self.done, "total": self.total,
                 "message": self.message, "warning": self.warning, "info": self.info, "failed": self.failed, "eta": eta,
+                "listing": listing,
             }
 
     def running(self) -> bool:
@@ -100,6 +109,7 @@ class Scanner:
                 return False
             self.state, self.job, self.phase, self.done, self.total = "running", job, phase, 0, 0
             self.message, self.warning, self.info, self.failed = "", "", "", 0
+            self.listing = None
             self.started = time.time()
             self._cancel = False
         return True
@@ -255,7 +265,23 @@ class Scanner:
             self._set(speed={"sec": round(max(elapsed / len(rest), 0.001), 4), "basis": "sample", "n": len(rest)})
 
     def _reconcile(self, library: Library, source: Source) -> None:
-        entries = source.list(lambda n: self._set(done=n))
+        known = library.speed(True) or library.speed(False)   # 전에 스캔해 본 적이 있으면 그 속도로 미리 어림한다
+
+        def on_list(count: int) -> None:
+            tally = getattr(source, "tally", None)
+            listing = None
+            if tally is not None:
+                years = sorted(tally.items(), key=lambda kv: (kv[0] == "none", -int(kv[0]) if kv[0].isdigit() else 0))
+                listing = {
+                    "years": [{"key": key, "count": n} for key, n in years],
+                    "reading": getattr(source, "reading_year", ""),
+                    "can_stop": bool(source.can_stop_list),
+                    "sec": known,
+                }
+            self._set(done=count, total=int(getattr(source, "expected", 0) or 0), listing=listing)
+
+        self._list_started = time.time()
+        entries = source.list(on_list)
         seen = set()
         touched: List[Item] = []
         with library.lock:
@@ -287,8 +313,12 @@ class Scanner:
                 item.sidecars = list(entry.sidecars)
                 touched.append(item)
             if getattr(source, "partial", False):
-                note = "사진 목록을 끝까지 받지 못했습니다(%s장 중 %s장). 잠시 뒤 ‘연도 선택 · 다시 스캔’을 누르면 나머지를 다시 읽습니다." % (
-                    getattr(source, "expected", "?"), getattr(source, "seen", "?"))
+                counts = (getattr(source, "expected", "?"), getattr(source, "seen", "?"))
+                if getattr(source, "stopped_early", False):
+                    note = ("사진 목록을 %s개 중 %s개까지만 읽고 멈췄습니다. 마지막으로 읽던 해의 사진은 일부만 들어 있을 수 있습니다. "
+                            "나머지는 ‘연도 선택 · 다시 스캔’을 누르면 읽습니다.") % counts
+                else:
+                    note = "사진 목록을 끝까지 받지 못했습니다(%s개 중 %s개). 잠시 뒤 ‘연도 선택 · 다시 스캔’을 누르면 나머지를 다시 읽습니다." % counts
                 self._set(warning=(self.warning + " " if self.warning else "") + note)
             else:
                 for item in library.items.values():

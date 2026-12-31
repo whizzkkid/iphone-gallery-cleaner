@@ -120,6 +120,16 @@ input.input:focus, select.select:focus, .btn:focus-visible { outline: 2px solid 
 @media (prefers-reduced-motion: reduce) { .bar.indeterminate > i { animation: none; margin-left: 0; width: 100%; opacity: .4; } }
 .scanning .numbers { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 14px; }
 .scanning .btn { margin-top: 28px; }
+.scanning .listing { margin-top: 28px; text-align: left; border-top: 1px solid var(--line); padding-top: 18px; }
+.scanning .listing .btn { margin-top: 16px; }
+.scanning .listing .note { margin-top: 8px; }
+.ly-rows { display: grid; gap: 6px; margin-top: 14px; }
+.ly { display: grid; grid-template-columns: 90px 1fr auto; gap: 10px; align-items: baseline; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-variant-numeric: tabular-nums; }
+.ly span { color: var(--muted); font-size: 14px; }
+.ly small { color: var(--muted); font-size: 13px; }
+.ly.reading { border-color: var(--accent); }
+.ly.reading span { color: var(--accent); }
+.yr-part { display: block; font-size: 11.5px; font-weight: 600; color: var(--warn, #9a6700); }
 
 /* ---------- 본 화면 ---------- */
 .top { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
