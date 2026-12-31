@@ -423,12 +423,17 @@
   }
 
   // ---------- ② 비슷한 사진 ----------
+  // 묶음에서 지금 '남김'으로 정해진 사진들 (아직 정하지 않은 사진은 빼고)
+  function keptIds(g) {
+    return g.items.filter((i) => (g.resolved || i.explicit) && i.state === "keep").map((i) => i.id);
+  }
   function groupHtml(g) {
     const first = g.items[0] || {};
+    const kept = keptIds(g).length;
     return `<section class="group ${g.resolved ? "resolved" : ""}" data-group="${g.id}">
       <div class="group-head">
         <h3>${esc(when(first.taken))}</h3><span class="meta">${g.items.length}장</span>
-        <span class="status">${g.resolved ? "골랐음" : "고르는 중"}</span>
+        <span class="status">${g.resolved ? `${kept}장 남김 · ${g.items.length - kept}장 삭제` : "고르는 중"}</span>
         <span class="spacer"></span>
         <button class="btn small" data-act="recommended" title="가장 선명한 사진 한 장만 남깁니다">추천 사진만 남기기</button>
         <button class="btn small" data-act="keep_all">모두 남기기</button>
@@ -468,7 +473,7 @@
           <select class="select" id="sim-level">${Object.entries(S.options.sim_levels).map(([k, v]) => `<option value="${k}" ${st.settings.sim_level === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>
         <button class="btn small" id="sim-all" ${c.groups_unresolved ? "" : "disabled"}>남은 묶음 모두 추천대로</button>
       </div>
-      <p class="hint"><b>남길 사진을 누르세요.</b> 나머지는 삭제 예정이 됩니다. 여러 장을 남기려면 ⌘(또는 Ctrl)을 누른 채 클릭하세요. ⤢ 를 누르면 크게 보면서 ← → 로 비교할 수 있습니다.</p>
+      <p class="hint"><b>남길 사진을 누르세요.</b> 나머지는 삭제 예정이 됩니다. <b>더 남기고 싶은 사진도 누르면 함께 남고</b>, 남긴 사진을 다시 누르면 삭제 예정으로 바뀝니다. ⤢ 를 누르면 크게 보면서 ← → 로 비교할 수 있습니다.</p>
       <div id="sim-list"></div>`;
     const list = pane.querySelector("#sim-list");
     if (!G.groups.length) {
@@ -510,14 +515,16 @@
           onChange: () => { const node = list.querySelector(`[data-group="${g.id}"]`); if (node) { g.resolved = g.items.every((i) => i.explicit); node.outerHTML = groupHtml(g); } },
         });
       }
+      // 누를 때마다 그 사진의 남김/삭제가 바뀐다. 아직 고르지 않은 묶음에서는 처음 누른 사진만 남는다.
+      // ⌘(또는 Ctrl)을 누른 채 클릭하면 여러 장을 남겼더라도 그 사진 한 장만 남긴다.
       let keep;
-      if (e.metaKey || e.ctrlKey || e.shiftKey) {
-        const current = new Set(g.resolved ? g.items.filter((i) => i.state === "keep").map((i) => i.id) : []);
-        if (current.has(id)) current.delete(id); else current.add(id);
-        if (!current.size) return toast("묶음에서 적어도 한 장은 남겨야 합니다.", true);
-        keep = [...current];
-      } else {
+      if (e.metaKey || e.ctrlKey) {
         keep = [id];
+      } else {
+        const current = new Set(keptIds(g));
+        if (current.has(id)) current.delete(id); else current.add(id);
+        if (!current.size) return toast("묶음에서 적어도 한 장은 남겨야 합니다. 다른 사진을 먼저 남긴 뒤 이 사진을 눌러 주세요.", true);
+        keep = [...current];
       }
       applyGroup(g, { action: "keep", keep }).catch(fail);
     };
