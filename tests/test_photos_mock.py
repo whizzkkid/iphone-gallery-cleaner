@@ -4,6 +4,8 @@
 우리 쪽 코드의 흐름(목록 → 분석 → 삭제 → 앨범)이 맞는지만 확인한다.
 실제 맥에서의 동작은  ./run.sh doctor  로 확인한다.
 """
+import importlib.abc
+import importlib.machinery
 import io
 import sys
 import threading
@@ -82,7 +84,11 @@ class World:
         self.deleted = []
         # 사진 앱이 이미지 요청에 어떻게 답할지 (ok / small / nil / cloud / error / silent)
         self.image = "ok"        # 크기를 맞춘 이미지, 동기 요청
-        self.data = "ok"         # 원본 파일 데이터 (ok / nil / cloud)
+        self.data = "ok"         # 원본 파일 데이터 (ok / nil / cloud: 원본이 iCloud에만 있다)
+        self.download = "ok"     # iCloud에서 원본 받아 오기 (ok / error)
+        self.error_code = -1     # "error" 응답에 담을 오류 번호
+        self.needs_appkit = False  # 참이면 AppKit을 올리기 전에는 이미지 요청이 빈 응답으로 끝난다
+        self.appkit_loaded = False
         self.async_ = "ok"       # 크기를 맞춘 이미지, 비동기 요청 (주 스레드 실행 루프로 답이 온다)
         self.thumb = "small"     # 이 맥에 있는 작은 미리보기
         self.small_side = 600
@@ -194,16 +200,21 @@ def install_fakes(monkeypatch, world):
             return buf.getvalue()
 
     class FakeError:
+        def __init__(self, number):
+            self.number = number
+
         def domain(self):
             return "PHPhotosErrorDomain"
 
         def code(self):
-            return 3164
+            return self.number
 
         def localizedDescription(self):
-            return "network access required"
+            return "The operation couldn’t be completed. (PHPhotosErrorDomain error %d.)" % self.number
 
     def reply(kind, asset, size):
+        if world.needs_appkit and not world.appkit_loaded and kind != "silent":
+            return None, {"PHImageResultRequestIDKey": 7}       # NSImage 를 만들 수 없으면 오류도 없이 빈 응답
         if kind == "ok":
             return NSImage(asset.image, size), {}
         if kind == "small":
@@ -211,7 +222,7 @@ def install_fakes(monkeypatch, world):
         if kind == "cloud":
             return None, {"PHImageResultIsInCloudKey": 1}
         if kind == "error":
-            return None, {"PHImageErrorKey": FakeError()}
+            return None, {"PHImageErrorKey": FakeError(world.error_code)}
         if kind == "nil":
             return None, {}
         return None  # silent: 아무 답도 하지 않는다
@@ -232,13 +243,14 @@ def install_fakes(monkeypatch, world):
             return 7
 
         def requestImageDataAndOrientationForAsset_options_resultHandler_(self, asset, options, handler):
-            world.requests.append("data")
-            if world.data == "ok":
+            network = bool(options.values.get("setNetworkAccessAllowed_"))
+            world.requests.append("download" if network else "data")
+            if world.data == "ok" or (world.data == "cloud" and network and world.download == "ok"):
                 buf = io.BytesIO()
                 asset.image.save(buf, "JPEG", quality=95)
                 handler(buf.getvalue(), "public.jpeg", 1, {})
-            elif world.data == "cloud":
-                handler(None, None, 0, {"PHImageResultIsInCloudKey": 1})
+            elif world.data == "cloud":   # 실제 맥에서 본 응답: 네트워크를 쓰지 않으면 3164, 받다가 실패하면 3169
+                handler(None, None, 0, {"PHImageErrorKey": FakeError(3169 if network else 3164)})
             else:
                 handler(None, None, 0, {})
 
@@ -298,6 +310,29 @@ def install_fakes(monkeypatch, world):
         yield
 
     objc.autorelease_pool = autorelease_pool
+
+    def lookUpClass(name):
+        if name == "NSImage" and world.needs_appkit and not world.appkit_loaded:
+            raise LookupError(name)
+        return object
+
+    objc.lookUpClass = lookUpClass
+
+    class AppKitFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+        """`import AppKit` 을 흉내 낸다: 올리는 순간부터 NSImage 를 쓸 수 있게 된다."""
+
+        def find_spec(self, name, path=None, target=None):
+            if name == "AppKit" and world.needs_appkit:
+                return importlib.machinery.ModuleSpec(name, self)
+            return None
+
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            world.appkit_loaded = True
+
+    monkeypatch.setattr(sys, "meta_path", [AppKitFinder()] + list(sys.meta_path))
     monkeypatch.setitem(sys.modules, "Photos", photos)
     monkeypatch.setitem(sys.modules, "Foundation", foundation)
     monkeypatch.setitem(sys.modules, "objc", objc)
@@ -308,7 +343,11 @@ def install_fakes(monkeypatch, world):
 def world(tmp_path, monkeypatch):
     from PIL import Image, ImageFilter
 
+    import gallery_cleaner.sources.photos as photos_module
+
     monkeypatch.setenv("GALLERY_CLEANER_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(photos_module.DOWNLOAD_ENV, raising=False)
+    monkeypatch.setattr(photos_module, "_appkit", None)        # AppKit을 올렸는지 기억해 둔 것을 지운다
     w = World()
     t0 = 1_700_000_000.0
     shot = make_photo(7, (1300, 1000))
@@ -320,7 +359,8 @@ def world(tmp_path, monkeypatch):
     w.assets["FFFF-6/L0/001"] = FakeAsset("FFFF-6/L0/001", t0 + 9500, make_photo(3), subtypes=1 << 3)
     w.selfies = ["FFFF-6/L0/001"]
     install_fakes(monkeypatch, w)
-    return w
+    yield w
+    sys.modules.pop("AppKit", None)
 
 
 def open_and_scan():
@@ -512,7 +552,12 @@ def test_photos_reports_why_nothing_worked(world):
     world.async_ = "nil"
     with pytest.raises(SourceError) as failure:
         source.open_image("AAAA-1/L0/001", 1024)
-    assert "PHPhotosErrorDomain 3164" in str(failure.value) and "오류를 돌려주었습니다" in str(failure.value)
+    assert "PHPhotosErrorDomain -1" in str(failure.value) and "오류를 돌려주었습니다" in str(failure.value)
+
+    world.error_code = 3169                                      # 뜻을 아는 오류 번호는 풀어서 보여 준다
+    with pytest.raises(SourceError) as failure:
+        source.open_image("AAAA-1/L0/001", 1024)
+    assert "네트워크 오류 (오류 3169)" in str(failure.value)
 
     world.image = world.async_ = world.thumb = "silent"
     world.data = "nil"
@@ -556,18 +601,22 @@ def test_photos_diagnose_and_doctor_check(world, capsys):
     source = PhotosSource()
     entries = source.list()
     rows = source.diagnose("AAAA-1/L0/001")
-    assert [(r["way"], r["ok"]) for r in rows] == [("image", False), ("data", True), ("async", True), ("thumb", True)]
+    assert [(r["way"], r["ok"]) for r in rows] == [
+        ("image", False), ("data", True), ("async", True), ("thumb", True), ("download", False)]
     assert rows[0]["note"] == "빈 응답" and rows[1]["size"] == (1024, 768)
+    assert rows[4]["skipped"] and rows[4]["note"] == "필요 없음" and "download" not in world.requests
 
-    assert _check_photo_loading(source, entries) is True
+    assert _check_photo_loading(source, entries) == "ok"
     out = capsys.readouterr().out
     assert "[실패] 크기를 맞춘 이미지" in out and "[OK]   이 맥에 있는 원본 파일" in out
-    assert "요약: 크기를 맞춘 이미지 0/5, 이 맥에 있는 원본 파일 5/5" in out and "모두 불러왔습니다" in out
+    assert "[생략] iCloud에서 원본 받아 오기" in out
+    assert "요약: 크기를 맞춘 이미지 0/5, 이 맥에 있는 원본 파일 5/5" in out and "iCloud에서 원본 받아 오기 0/0" in out
+    assert "모두 불러왔습니다" in out and "./run.sh --photos 로 실행하면 됩니다." in out
 
     world.data, world.async_, world.thumb = "nil", "nil", "nil"
-    assert _check_photo_loading(source, entries) is False
+    assert _check_photo_loading(source, entries) == "problem"
     out = capsys.readouterr().out
-    assert "불러오지 못했습니다" in out and "출력 전체를 알려 주시면" in out
+    assert "어떤 방법으로도 불러오지 못했습니다" in out and "출력 전체를 알려 주시면" in out
 
     # doctor 는 앱과 같은 조건(다른 스레드에서 읽고, 주 스레드는 실행 루프)으로 점검한다
     from gallery_cleaner import mainloop
@@ -582,7 +631,7 @@ def test_photos_diagnose_and_doctor_check(world, capsys):
         seen["loop"] = mainloop.is_running()
         return [(r["way"], r["ok"]) for r in source.diagnose("AAAA-1/L0/001")]
 
-    assert _like_the_app(work) == [("image", False), ("data", False), ("async", True), ("thumb", True)]
+    assert _like_the_app(work) == [("image", False), ("data", False), ("async", True), ("thumb", True), ("download", False)]
     assert seen["thread"] is not threading.main_thread() and seen["loop"] and not mainloop.is_running()
     with pytest.raises(ZeroDivisionError):
         _like_the_app(lambda: 1 / 0)
@@ -658,3 +707,81 @@ def test_serve_moves_http_server_off_the_main_thread(world, monkeypatch, capsys)
     plain.stop.set()
     _serve(plain)
     assert plain.thread is threading.main_thread() and plain.calls == ["close"]
+
+
+# ---------- 실제 맥에서 본 상황: 이미지 요청은 전부 빈 응답, 원본은 iCloud에만 있다 ----------
+
+def test_photos_loads_appkit_so_images_can_be_made(world):
+    """AppKit이 올라와 있지 않으면 사진 앱이 NSImage 를 만들지 못한다고 보고, 먼저 올린다."""
+    from gallery_cleaner.sources import photos
+
+    world.needs_appkit = True
+    world.data = "cloud"                                        # 원본은 iCloud에만 있다
+    source, library = open_and_scan()
+    assert source.appkit == {"before": False, "loaded": True, "error": "", "after": True}
+    items = library.alive()
+    assert len(items) == 6 and not [it for it in items if it.err]
+    assert set(world.requests) == {"image"} and source._prefer == "image"
+    assert not any(it.q.get("lowres") for it in items)
+    assert photos.load_appkit()["loaded"] and sys.modules.get("AppKit") is not None
+
+
+def test_photos_survives_without_appkit(world):
+    from gallery_cleaner.sources.photos import PhotosSource
+
+    source = PhotosSource()                                     # 이 테스트 환경에는 AppKit이 없다
+    assert source.appkit["loaded"] is False and "AppKit" in source.appkit["error"]
+    source.list()
+    image, info = source.open_image("AAAA-1/L0/001", 1024)
+    assert image.size == (1024, 768) and info["way"] == "image"
+
+
+def test_photos_downloads_originals_only_when_allowed(world, monkeypatch, capsys):
+    """이미지 요청이 모두 빈 응답이고 원본이 iCloud에만 있으면, 허락받았을 때만 원본을 받아 온다."""
+    from gallery_cleaner.__main__ import _check_photo_loading
+    from gallery_cleaner.sources import photos
+    from gallery_cleaner.sources.base import SourceError
+
+    world.image = world.async_ = world.thumb = "nil"
+    world.data = "cloud"
+    source = photos.PhotosSource()
+    entries = source.list()
+    assert source.download is False
+    with pytest.raises(SourceError) as failure:
+        source.open_image("AAAA-1/L0/001", 1024)
+    assert "iCloud에만 있는 사진" in str(failure.value) and "원본이 iCloud에만 있음 (오류 3164)" in str(failure.value)
+    assert "download" not in world.requests                     # 허락 없이는 원본을 받지 않는다
+
+    rows = {r["way"]: r for r in source.diagnose("AAAA-1/L0/001")}
+    assert rows["download"]["ok"] and rows["download"]["size"] == (1024, 768)
+    assert rows["data"]["note"] == "원본이 iCloud에만 있음 (오류 3164)"
+    assert _check_photo_loading(source, entries) == "caution"
+    out = capsys.readouterr().out
+    assert "iCloud에서 원본을 받아 와야만 읽을 수 있습니다" in out and "./run.sh --photos --download-originals" in out
+
+    monkeypatch.setenv(photos.DOWNLOAD_ENV, "1")                # --download-originals 로 실행한 경우
+    world.requests.clear()
+    allowed, library = open_and_scan()
+    assert allowed.download is True and allowed._prefer == "download"
+    items = library.alive()
+    assert len(items) == 6 and not [it for it in items if it.err] and not any(it.q.get("lowres") for it in items)
+    assert world.requests.count("download") == 6
+    by_key = {it.key: it for it in items}
+    assert library.reasons(by_key["BBBB-2/L0/001"]) == ("blur",)   # 원본으로 분석하므로 흐림 판정도 한다
+
+    world.download = "error"                                    # 받다가 실패하면 그 이유를 알려 준다
+    with pytest.raises(SourceError) as failure:
+        allowed.open_image("AAAA-1/L0/001", 1024)
+    assert "네트워크 오류 (오류 3169)" in str(failure.value)
+
+
+def test_photos_diagnose_shows_what_photos_sent_back(world):
+    from gallery_cleaner.sources.photos import PhotosSource
+
+    world.needs_appkit = True
+    source = PhotosSource()
+    source.list()
+    world.appkit_loaded = False                                 # AppKit을 올려도 소용없는 경우를 가정
+    rows = {r["way"]: r for r in source.diagnose("AAAA-1/L0/001")}
+    assert rows["image"]["note"] == "빈 응답 [ResultRequestID=7]"  # 사진 앱이 함께 보낸 정보를 그대로 보여 준다
+    assert rows["data"]["ok"]
