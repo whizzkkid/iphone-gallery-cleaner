@@ -1,0 +1,133 @@
+#!/bin/bash
+# 갤러리 정리 맥 앱(갤러리 정리.app)이 부르는 실행기.
+#   launcher.sh start   프로그램이 꺼져 있으면 켜고, 화면(브라우저)을 연다
+#   launcher.sh open    화면을 다시 연다 (꺼져 있으면 start 와 같다)
+#   launcher.sh alive   프로그램이 켜져 있으면 0, 아니면 1
+#   launcher.sh stop    프로그램을 끈다
+#   launcher.sh why     프로그램이 저절로 꺼졌을 때: 예기치 않게 꺼진 것이면 안내 글을 출력한다 (아니면 아무것도 출력하지 않음)
+# 문제가 생기면 표준 오류로 한글 안내를 내보내고 1로 끝난다. 앱이 그 글을 알림창으로 보여 준다.
+# 시험용 환경 변수: GC_PYTHON(쓸 파이썬), GC_OPEN(주소를 여는 명령)
+
+REPO="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)"
+DATA="${GALLERY_CLEANER_HOME:-$HOME/.gallery-cleaner}"
+STATE="$DATA/app.state"
+LOG="$DATA/app.log"
+OPEN="${GC_OPEN:-open}"
+WAIT_STEPS="${GC_START_WAIT:-300}"   # 0.2초씩, 기본 60초
+
+# 앱에서 부르면 언어 설정이 비어 있다. 한글 출력이 깨지지 않게 맞춰 둔다.
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+export LANG="${LANG:-en_US.UTF-8}"
+
+fail() {
+  for line in "$@"; do echo "$line" >&2; done
+  exit 1
+}
+
+field() {
+  [ -f "$STATE" ] || return 0
+  sed -n "s/^$1=//p" "$STATE" | head -n 1
+}
+
+alive() {
+  local pid
+  pid="$(field pid)"
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  # 같은 번호를 다른 프로그램이 이어받았을 수도 있으니 이름도 본다
+  ps -p "$pid" -o command= 2>/dev/null | grep -q "gallery_cleaner" || return 1
+  return 0
+}
+
+open_page() {
+  local url
+  url="$(field url)"
+  [ -n "$url" ] || fail "갤러리 정리의 주소를 알 수 없습니다." "앱을 끝냈다가 다시 열어 주세요."
+  "$OPEN" "$url" >/dev/null 2>&1 || fail "브라우저를 열지 못했습니다." "브라우저 주소창에 직접 입력해 주세요: $url"
+}
+
+start() {
+  if alive; then
+    open_page
+    return 0
+  fi
+  local py="${GC_PYTHON:-}"
+  if [ -z "$py" ]; then
+    py="$REPO/.venv/bin/python"
+    local again="터미널에서 프로그램 폴더로 가서  ./run.sh app  을 한 번 실행한 뒤 다시 열어 주세요. (프로그램 폴더: $REPO)"
+    [ -x "$py" ] || fail "갤러리 정리를 실행할 준비가 되어 있지 않습니다." "$again"
+    local want have
+    want="$(cksum "$REPO/requirements.txt" 2>/dev/null | cut -d' ' -f1)"
+    have="$(cat "$REPO/.venv/.requirements.sha" 2>/dev/null)"
+    [ -n "$want" ] && [ "$want" = "$have" ] || fail "프로그램이 바뀌어서 구성 요소를 다시 설치해야 합니다." "$again"
+  fi
+  mkdir -p "$DATA" || fail "작업 폴더를 만들 수 없습니다: $DATA"
+  if [ -f "$LOG" ]; then   # 기록은 마지막 300줄만 남긴다
+    tail -n 300 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+  rm -f "$STATE"
+  cd "$REPO" || fail "프로그램 폴더로 갈 수 없습니다: $REPO"
+  echo "--- $(date '+%Y-%m-%d %H:%M:%S') 시작" >> "$LOG"
+  nohup "$py" -m gallery_cleaner --no-browser --state-file "$STATE" >> "$LOG" 2>&1 < /dev/null &
+  local child=$!
+  local step=0
+  while [ "$step" -lt "$WAIT_STEPS" ]; do
+    if alive; then
+      open_page
+      return 0
+    fi
+    kill -0 "$child" 2>/dev/null || break
+    sleep 0.2
+    step=$((step + 1))
+  done
+  kill "$child" 2>/dev/null
+  fail "갤러리 정리를 시작하지 못했습니다." "마지막 기록 ($LOG):" "$(tail -n 6 "$LOG" 2>/dev/null)"
+}
+
+stop() {
+  local pid
+  pid="$(field pid)"
+  if alive; then
+    # 프로그램은 끝나면서 상태 파일을 먼저 지우므로, 파일이 아니라 프로세스가 사라질 때까지 기다린다
+    kill "$pid" 2>/dev/null
+    local step=0
+    while [ "$step" -lt 40 ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.2
+      step=$((step + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null
+    fi
+  fi
+  rm -f "$STATE"
+  return 0
+}
+
+why() {
+  # 프로그램은 제대로 끝날 때 상태 파일을 지운다. 파일이 남아 있는데 꺼져 있으면 예기치 않게 꺼진 것이다.
+  [ -f "$STATE" ] || return 0
+  alive && return 0
+  rm -f "$STATE"
+  echo "갤러리 정리가 예기치 않게 꺼졌습니다."
+  echo "앱을 다시 열어 보세요. 사진 앱 보관함을 열 때마다 꺼진다면 이 앱에 사진 접근이 허용되지 않은 것일 수 있습니다: 시스템 설정 → 개인정보 보호 및 보안 → 사진 에서 ‘갤러리 정리’를 확인해 주세요."
+  echo "터미널에서 ./run.sh 로 실행하면 전처럼 쓸 수 있습니다. 기록 파일: $LOG"
+  local last
+  last="$(tail -n 4 "$LOG" 2>/dev/null)"
+  if [ -n "$last" ]; then
+    echo "마지막 기록:"
+    echo "$last"
+  fi
+  return 0
+}
+
+case "${1:-}" in
+  why) why ;;
+  start) start ;;
+  open) if alive; then open_page; else start; fi ;;
+  alive) alive ;;
+  stop) stop ;;
+  *) fail "쓰는 법: launcher.sh start | open | alive | stop | why" ;;
+esac

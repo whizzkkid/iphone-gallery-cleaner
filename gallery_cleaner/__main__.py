@@ -173,6 +173,41 @@ def _check_photo_loading(source, entries) -> str:
     return "caution" if small else "ok"
 
 
+def _write_state(path: str, url: str) -> str:
+    """맥 앱 실행기가 읽을 파일: 이 프로그램의 프로세스 번호와 화면 주소."""
+    target = os.path.abspath(os.path.expanduser(path))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    temp = "%s.%d.tmp" % (target, os.getpid())
+    with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
+        handle.write("pid=%d\nurl=%s\nversion=%s\n" % (os.getpid(), url, __version__))
+    os.replace(temp, target)
+    return target
+
+
+def _remove_state(path: str) -> None:
+    """끝날 때 상태 파일을 지운다. 그사이 다른 실행이 덮어썼으면 건드리지 않는다."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            mine = ("pid=%d\n" % os.getpid()) in handle.read()
+        if mine:
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _quit_on_terminate() -> None:
+    """종료 신호(SIGTERM)를 Ctrl+C 처럼 다뤄서, 앱을 끝낼 때도 차례대로 정리하고 끝나게 한다."""
+    import signal
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, stop)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def _serve(server) -> None:
     """서버를 돌린다. macOS에서는 주 스레드가 실행 루프를 돌아야 사진 앱의 응답을 받을 수 있다."""
     from . import mainloop
@@ -211,6 +246,7 @@ def main() -> int:
     parser.add_argument("--years", metavar="연도", help="--folder/--photos 와 함께: 고르는 화면 없이 바로 스캔할 연도. 예: 2025,2024 / 전체는 all")
     parser.add_argument("--download-originals", action="store_true",
                         help="사진 앱 보관함: 이 맥에 원본이 없는 사진은 iCloud에서 원본을 받아 분석 (시간·데이터가 많이 듦)")
+    parser.add_argument("--state-file", metavar="파일", help=argparse.SUPPRESS)  # 맥 앱 실행기가 쓴다: 프로세스 번호와 주소를 적어 둘 파일
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args()
 
@@ -261,7 +297,15 @@ def main() -> int:
         print("(원본 받아 오기 켬: 사진 앱 보관함에서 이 맥에 원본이 없는 사진은 iCloud에서 원본을 받아 분석합니다.)")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    _serve(server)
+    state = ""
+    if args.state_file:
+        _quit_on_terminate()
+        state = _write_state(args.state_file, url)
+    try:
+        _serve(server)
+    finally:
+        if state:
+            _remove_state(state)
     return 0
 
 
