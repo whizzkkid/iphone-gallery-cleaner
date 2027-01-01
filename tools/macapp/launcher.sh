@@ -47,7 +47,8 @@ alive() {
   esac
   kill -0 "$pid" 2>/dev/null || return 1
   # 같은 번호를 다른 프로그램이 이어받았을 수도 있으니 이름도 본다
-  ps -p "$pid" -o command= 2>/dev/null | grep -q "gallery_cleaner" || return 1
+  # -ww: 줄을 자르지 않는다. 없으면 맥의 ps 는 79자에서 잘라서, 경로가 긴 곳(앱 안의 파이썬 등)에서는 못 찾는다.
+  ps -ww -p "$pid" -o command= 2>/dev/null | grep -q "gallery_cleaner" || return 1
   return 0
 }
 

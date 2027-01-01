@@ -87,7 +87,7 @@ launch_roundtrip() {
   page="$(curl -fsS --max-time 20 "$url")" || die "화면을 받지 못했습니다: $url"
   echo "$page" | grep -q "갤러리 정리" || die "화면 내용이 예상과 다릅니다"
   GALLERY_CLEANER_HOME="$home" "$launch" alive || die "켜져 있다고 나와야 합니다"
-  ps ax -o command= | grep -F "gallery_cleaner" | grep -v grep | cut -c1-200 || true
+  ps axww -o command= | grep -F "gallery_cleaner" | grep -v grep | cut -c1-200 || true
   GALLERY_CLEANER_HOME="$home" "$launch" stop
   if GALLERY_CLEANER_HOME="$home" "$launch" alive; then die "껐는데 아직 켜져 있습니다"; fi
   echo "stop → 꺼짐. 기록 마지막 줄: $(tail -n 1 "$home/app.log")"

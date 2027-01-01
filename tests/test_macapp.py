@@ -237,8 +237,9 @@ def test_standalone_launcher_runs_the_python_inside_the_app(home, tmp_path, monk
     assert served.returncode == 0, served.stderr
     url, how = served.stdout.split()
     assert how == "started" and launcher("alive", GC_BUNDLE=str(bundle)).returncode == 0
+    assert launcher("alive", GC_BUNDLE=str(bundle), COLUMNS="20").returncode == 0      # 좁은 터미널에서도 찾는다
     pid = int(read_state(folder / "app.state")["pid"])
-    command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    command = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
     assert "gallery_cleaner" in command
     environ = Path("/proc/%d/environ" % pid)
     if environ.exists():                                                   # 리눅스에서만 볼 수 있다
@@ -450,6 +451,8 @@ def test_install_asks_to_quit_a_running_app_it_cannot_stop(mac, monkeypatch):
     try:
         monkeypatch.setenv("GC_QUIT_WAIT", "2")
         monkeypatch.setenv("GALLERY_CLEANER_HOME", str(tmp / "gc-home"))
+        monkeypatch.setenv("COLUMNS", "40")                           # 좁은 터미널: ps 가 줄을 잘라도 찾아야 한다
+        monkeypatch.setenv("LC_ALL", "C")                             # 한글을 못 쓰는 글자 설정에서도 찾아야 한다
         busy = install(repo, str(dest))
         assert busy.returncode == 1 and "아직 실행 중" in busy.stdout
         assert applet.exists()                                        # 실행 중인 앱은 지우지 않았다
