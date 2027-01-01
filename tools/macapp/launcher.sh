@@ -65,7 +65,7 @@ pick_python() {
   if [ -n "$BUNDLE" ]; then
     # 독립 실행형 앱: 앱 안에 든 파이썬을 쓴다. 이 맥에 깔린 파이썬이나 그 설정에 영향받지 않게 한다.
     if [ "$(uname -s)" = "Darwin" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != "1" ]; then
-      fail "이 앱은 Apple Silicon(M1 이후) 맥에서만 실행됩니다." "인텔 맥에서는 프로그램 폴더를 받아 ./run.sh 로 실행하는 방법을 써 주세요. 안내: https://github.com/whizzkkid/iphone-gallery-cleaner"
+      fail "이 앱은 Apple Silicon(M1 이후) 맥에서만 실행됩니다." "인텔 맥용 앱은 없습니다. 안내: https://github.com/whizzkkid/iphone-gallery-cleaner#download"
     fi
     [ -n "$PY" ] || PY="$BUNDLE/python/bin/python3"
     [ -x "$PY" ] || fail "앱이 온전하지 않아 실행할 수 없습니다." "앱을 휴지통에 넣고 다시 내려받아 주세요."

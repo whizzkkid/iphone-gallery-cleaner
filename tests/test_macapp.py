@@ -269,7 +269,7 @@ def test_standalone_launcher_explains_what_is_wrong(home, tmp_path, monkeypatch)
         (tools / name).write_text("#!/bin/sh\n%s\n" % body, encoding="utf-8")
         (tools / name).chmod(0o755)
     intel = launcher("serve", GC_BUNDLE=str(make_bundle(tmp_path)), PATH="%s:%s" % (tools, os.environ["PATH"]))
-    assert intel.returncode == 1 and "Apple Silicon" in intel.stderr and "./run.sh" in intel.stderr
+    assert intel.returncode == 1 and "Apple Silicon" in intel.stderr and "인텔 맥용 앱은 없습니다" in intel.stderr
     assert not (folder / "app.state").exists()
 
 
