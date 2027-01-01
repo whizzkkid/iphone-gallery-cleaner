@@ -8,6 +8,7 @@
 #   4) 앱 안의 실행기로 프로그램 켜기 → 화면 응답 → 끄기
 #   5) 디스크 이미지를 (읽기 전용으로) 열어 그 안의 앱으로 4)를 한 번 더
 # GC_CHECK_GUI=1 이면 앱을 실제로 열어 창이 뜨는지도 본다(화면 캡처를 GC_CHECK_SHOT 에 남긴다). 이 부분은 실패해도 알리기만 한다.
+# 주의: 변수 바로 뒤에 한글이 오면 꼭 ${이름} 으로 쓴다. 맥의 bash(3.2)는 한글의 첫 바이트를 이름의 일부로 읽는다.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -19,13 +20,18 @@ PLIST="$APP/Contents/Info.plist"
 PY="$RES/python/bin/python3"
 WORK="$(mktemp -d)"
 MOUNT=""
+FINISHED=""
 cleanup() {
+  local status=$?
   GALLERY_CLEANER_HOME="$WORK/home" "$RES/launch" stop >/dev/null 2>&1 || true
   if [ -n "$MOUNT" ]; then
     GALLERY_CLEANER_HOME="$WORK/home-dmg" "$MOUNT/$(basename "$APP")/Contents/Resources/launch" stop >/dev/null 2>&1 || true
     hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
   fi
   rm -rf "$WORK"
+  # 끝까지 가지 못했으면 성공으로 끝나지 않게 한다 (맥의 bash 는 오류로 멈출 때 0으로 끝나는 경우가 있다)
+  if [ -z "$FINISHED" ] && [ "$status" -eq 0 ]; then status=1; fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -59,30 +65,33 @@ while IFS= read -r -d '' file; do
   count=$((count + 1))
   case "$kind" in *arm64*) ;; *) die "arm64 가 아닌 실행 파일: ${file#$APP/} ($kind)" ;; esac
   # 여러 종류가 든 파일(앱 스크립트 실행기)은 arm64 쪽만 본다
-  need="$(vtool -arch arm64 -show-build "$file" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
+  need="$(vtool -arch arm64 -show-build "$file" 2>/dev/null | awk '$1 == "minos" || $1 == "version" { print $2; exit }')"
   [ -n "$need" ] || continue
   if [ "$(number "$need")" -gt "$highest" ]; then
     highest="$(number "$need")"
     highest_file="${file#$APP/} (macOS $need)"
   fi
-done < <(find "$APP" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0)
-echo "실행 파일 $count개. 가장 높은 요구: $highest_file"
-[ "$count" -gt 20 ] || die "실행 파일이 너무 적습니다 ($count개)"
+done < <(find "$APP" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -100 \) -print0)
+echo "실행 파일 ${count}개. 가장 높은 요구: ${highest_file}"
+[ "$count" -gt 20 ] || die "실행 파일이 너무 적습니다 (${count}개)"
 [ "$highest" -le "$(number "$MIN")" ] || die "최소 macOS $MIN 보다 높은 버전을 요구하는 파일이 있습니다: $highest_file"
 
 step "3) 앱 안의 파이썬으로 구성 요소와 스캔 확인"
+began="$(date +%s)"
 inside="$(env -i HOME="$HOME" PATH=/usr/bin:/bin "$PY" -I -c 'import sys; print(sys.prefix)')"
+echo "앱 안의 파이썬 첫 실행: $(( $(date +%s) - began ))초"
 case "$inside" in "$RES/python"*) ;; *) die "앱 밖의 파이썬을 쓰고 있습니다: $inside" ;; esac
 env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
   "$PY" "$REPO/tools/macapp/smoke.py" --app-dir "$RES/app" --work "$WORK/smoke"
 
 # 앱 안의 실행기로 켜고, 화면을 받아 보고, 끈다.   launch_roundtrip <launch 경로> <작업 폴더>
 launch_roundtrip() {
-  local launch="$1" home="$2" out url how page
+  local launch="$1" home="$2" out url how page began
+  began="$(date +%s)"
   out="$(GALLERY_CLEANER_HOME="$home" "$launch" serve)"
   url="$(echo "$out" | sed -n 1p)"
   how="$(echo "$out" | sed -n 2p)"
-  echo "serve → $url ($how)"
+  echo "serve → $url ($how, $(( $(date +%s) - began ))초 걸림)"
   [ "$how" = "started" ] || die "방금 켠 것으로 나와야 합니다: $how"
   page="$(curl -fsS --max-time 20 "$url")" || die "화면을 받지 못했습니다: $url"
   echo "$page" | grep -q "갤러리 정리" || die "화면 내용이 예상과 다릅니다"
@@ -122,5 +131,6 @@ if [ -n "${GC_CHECK_GUI:-}" ]; then
   bash "$REPO/tools/macapp/check_gui.sh" "$APP" || echo "::warning::앱을 실제로 열어 보는 확인이 끝까지 가지 못했습니다 (위 출력 참고)"
 fi
 
+FINISHED="yes"
 echo ""
 echo "모두 통과"

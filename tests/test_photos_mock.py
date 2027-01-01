@@ -726,10 +726,11 @@ def test_photos_loads_appkit_so_images_can_be_made(world):
     assert photos.load_appkit()["loaded"] and sys.modules.get("AppKit") is not None
 
 
-def test_photos_survives_without_appkit(world):
+def test_photos_survives_without_appkit(world, monkeypatch):
     from gallery_cleaner.sources.photos import PhotosSource
 
-    source = PhotosSource()                                     # 이 테스트 환경에는 AppKit이 없다
+    monkeypatch.setitem(sys.modules, "AppKit", None)            # AppKit 을 올릴 수 없는 환경 (맥에서 돌려도 진짜 AppKit 을 올리지 않게)
+    source = PhotosSource()
     assert source.appkit["loaded"] is False and "AppKit" in source.appkit["error"]
     source.list()
     image, info = source.open_image("AAAA-1/L0/001", 1024)

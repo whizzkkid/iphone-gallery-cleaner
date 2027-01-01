@@ -83,7 +83,7 @@ def test_state_file_is_written_and_removed_on_terminate(tmp_path, monkeypatch):
     process = subprocess.Popen([sys.executable, "-m", "gallery_cleaner", "--no-browser", "--state-file", str(state)],
                                cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        assert wait_for(state.exists), "상태 파일이 생기지 않았습니다"
+        assert wait_for(state.exists, 120), "상태 파일이 생기지 않았습니다"    # 처음 켤 때는 오래 걸릴 수 있다(맥에서 30초 넘게)
         info = read_state(state)
         assert int(info["pid"]) == process.pid and info["url"].startswith("http://127.0.0.1:") and info["version"]
         assert stat.S_IMODE(state.stat().st_mode) == 0o600          # 나만 읽을 수 있게
@@ -314,6 +314,14 @@ def test_notices_list_every_bundled_package_with_its_licence(tmp_path):
     assert "- alpha 1.2 — MIT\n    python/lib/python3.12/site-packages/alpha-1.2.dist-info/licenses/LICENSE" in text
     assert "- beta 3 — BSD License\n    python/lib/python3.12/site-packages/beta-3.dist-info/COPYING.txt" in text
     assert "CPython 3.12.13" in text and "GPLv2" in text and "THIRD" not in text
+
+
+def test_shell_scripts_never_put_korean_right_after_a_variable():
+    """맥의 bash(3.2)는 $이름 바로 뒤에 오는 한글의 첫 바이트를 이름의 일부로 읽는다(글자가 깨지거나 빈 값이 된다). ${이름} 으로 써야 한다."""
+    pattern = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]")
+    for script in [ROOT / "run.sh", *sorted(MACAPP.glob("*.sh"))]:
+        for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), 1):
+            assert not pattern.search(line), "%s:%d  %s" % (script.name, number, line.strip())
 
 
 def test_applet_script_is_ascii_and_balanced():

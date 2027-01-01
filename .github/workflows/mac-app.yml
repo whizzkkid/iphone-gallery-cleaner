@@ -67,7 +67,10 @@ jobs:
         env:
           GC_CHECK_GUI: "1"
           GC_CHECK_SHOT: ${{ runner.temp }}/app-window.png
-        run: bash tools/macapp/check_standalone.sh "dist/갤러리 정리.app" dist/GalleryCleaner-macos-arm64.dmg
+        run: |
+          bash tools/macapp/check_standalone.sh "dist/갤러리 정리.app" dist/GalleryCleaner-macos-arm64.dmg 2>&1 | tee "$RUNNER_TEMP/check.log"
+          # 스크립트가 중간에 멈추고도 성공으로 끝나는 일이 없도록, 마지막 줄까지 갔는지 따로 본다
+          tail -n 1 "$RUNNER_TEMP/check.log" | grep -q "모두 통과"
       - name: 결과물 보관 (디스크 이미지)
         uses: actions/upload-artifact@v7
         with:

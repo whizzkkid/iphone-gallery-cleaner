@@ -30,8 +30,8 @@ sleep 6   # 창이 그려질 시간
 
 echo "--- 이 앱의 창 (이름, 위치와 크기)"
 cat > "${TMPDIR:-/tmp}/gc-windows.swift" <<'SWIFT'
+import AppKit
 import CoreGraphics
-import Foundation
 let target = CommandLine.arguments[1]
 let all = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
 var found = 0

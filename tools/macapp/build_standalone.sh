@@ -13,6 +13,7 @@
 # 처음 열 때 시스템 설정 → 개인정보 보호 및 보안 에서 한 번 허용해야 한다.
 #
 # 시험용 환경 변수: GC_BUILD_RUN_PYTHON (앱 안의 파이썬 대신 .pyc 만들기와 목록 만들기에 쓸 파이썬)
+# 주의: 변수 바로 뒤에 한글이 오면 꼭 ${이름} 으로 쓴다. 맥의 bash(3.2)는 한글의 첫 바이트를 이름의 일부로 읽는다.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -39,7 +40,9 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$REPO/gallery_cleaner/__init__.py")"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+FINISHED=""
+# 끝까지 가지 못했으면 성공으로 끝나지 않게 한다 (맥의 bash 는 오류로 멈출 때 0으로 끝나는 경우가 있다)
+trap 'status=$?; rm -rf "$WORK"; if [ -z "$FINISHED" ] && [ "$status" -eq 0 ]; then status=1; fi; exit "$status"' EXIT
 APP="$WORK/$NAME.app"
 RES="$APP/Contents/Resources"
 
@@ -132,6 +135,7 @@ done
 [ -n "$made" ] || { echo "디스크 이미지를 만들지 못했습니다."; exit 1; }
 (cd "$OUT" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
 
+FINISHED="yes"
 echo ""
 echo "만들었습니다 (갤러리 정리 $VERSION, 파이썬 $FULL_VERSION)"
 echo "  앱:          $OUT/$NAME.app  ($(du -sh "$OUT/$NAME.app" | cut -f1))"
