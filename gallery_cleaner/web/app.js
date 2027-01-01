@@ -70,7 +70,7 @@
     try {
       res = await fetch("/api/" + path, opts);
     } catch (e) {
-      throw new Error("프로그램과 연결이 끊겼습니다. 터미널에서 프로그램이 실행 중인지 확인해 주세요.");
+      throw new Error("프로그램과 연결이 끊겼습니다. 프로그램이 실행 중인지 확인해 주세요. (터미널에서 실행했다면 그 창을, 맥 앱으로 열었다면 앱을 다시 열어 주세요.)");
     }
     let data = {};
     try { data = await res.json(); } catch (e) { /* 빈 응답 */ }
@@ -421,7 +421,7 @@
         ${seen ? `<button class="btn ghost" id="yr-skip">지금까지의 결과 보기</button>` : `<button class="btn ghost" id="yr-close">다른 곳 정리하기</button>`}
         <button class="btn primary big" id="yr-start">스캔 시작</button>
       </div>
-      <p class="note">${basis}${plan.with_ai === false ? "" : " 사진 내용 분류(AI)까지 포함한 시간입니다."} 스캔하는 동안 이 창과 터미널을 닫지 마세요. 중간에 멈춰도 그때까지 살펴본 사진은 남습니다.</p>
+      <p class="note">${basis}${plan.with_ai === false ? "" : " 사진 내용 분류(AI)까지 포함한 시간입니다."} 스캔하는 동안 이 창을 닫거나 프로그램(터미널 또는 맥 앱)을 끝내지 마세요. 중간에 멈춰도 그때까지 살펴본 사진은 남습니다.</p>
     </div>`);
     app.appendChild(root);
     const boxes = [...root.querySelectorAll("[data-year]")];

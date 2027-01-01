@@ -4,6 +4,7 @@
 #   ./run.sh --folder 경로    폴더를 바로 열기
 #   ./run.sh --photos        사진 앱 보관함을 바로 열기 (macOS)
 #   ./run.sh doctor          환경 점검
+#   ./run.sh app             더블클릭으로 실행하는 맥 앱(갤러리 정리.app) 만들기 (macOS)
 set -e
 cd "$(dirname "$0")"
 
@@ -34,6 +35,11 @@ if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$CURRENT" ]; then
   .venv/bin/python -m pip install --quiet --upgrade pip
   .venv/bin/python -m pip install --quiet -r requirements.txt
   echo "$CURRENT" > "$STAMP"
+fi
+
+if [ "$1" = "app" ]; then
+  shift
+  exec /bin/bash tools/macapp/install.sh "$@"
 fi
 
 exec .venv/bin/python -m gallery_cleaner "$@"

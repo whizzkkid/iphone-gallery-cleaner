@@ -431,7 +431,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("폴더 선택 창은 macOS에서만 열 수 있습니다. 경로를 직접 입력해 주세요.")
         script = 'POSIX path of (choose folder with prompt "%s")' % str(body.get("prompt") or "사진이 들어 있는 폴더를 선택하세요").replace('"', "'")
         try:
-            done = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=600)
+            # 맥 앱의 창 뒤에 가려지지 않게, 선택 창을 맨 앞으로 가져온 뒤 띄운다
+            front = ["-e", "try", "-e", "activate", "-e", "end try"]
+            done = subprocess.run(["osascript", *front, "-e", script], capture_output=True, text=True, timeout=600)
         except Exception as exc:
             raise ApiError("폴더 선택 창을 열 수 없습니다: %s" % exc)
         if done.returncode != 0:
