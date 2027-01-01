@@ -124,7 +124,8 @@ class App:
         return source, library
 
     # ---------- 상태 ----------
-    def status(self) -> Dict[str, Any]:
+    def status(self, year: str = "") -> Dict[str, Any]:
+        """화면에 보여 줄 상태. year 를 주면 숫자(counts)는 그 해의 사진만 센다."""
         photos_ok, photos_note = False, "macOS에서만 사용할 수 있습니다."
         if sys.platform == "darwin":
             from .sources import photos
@@ -157,7 +158,9 @@ class App:
             out["source"] = self.source.describe()
             out["source"]["can_reveal"] = bool(self.source.can_reveal) and sys.platform == "darwin"
             out["source"]["albums"] = bool(self.source.albums)
-            out["counts"] = library.counts()
+            out["counts"] = library.counts(year)
+            out["year"] = year
+            out["years"] = library.year_summary()  # 살펴본 사진이 있는 연도 (결과를 연도별로 볼 때 쓴다)
             out["settings"] = {"bad_level": library.bad_level, "sim_level": library.sim_level}
             out["classify"] = library.scheme.settings()
             out["default_dest"] = actions.default_destination(self.source)
@@ -186,10 +189,19 @@ def _page(items: List[Any], query: Dict[str, List[str]], default_limit: int = 12
     return items[offset:offset + limit], offset, len(items)
 
 
+def _year(value: Any) -> str:
+    """요청에 든 '보고 있는 연도'. 비어 있으면 전체. 예: '2024', 날짜 없는 사진은 'none'."""
+    text = str(value or "")
+    if text and text != periods.NO_DATE and not (text.isascii() and text.isdigit() and len(text) <= 4):
+        raise ApiError("알 수 없는 연도입니다.")
+    return text
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "GalleryCleaner/" + __version__
     protocol_version = "HTTP/1.1"
     app: App = None  # type: ignore[assignment]
+    year = ""  # 이 요청이 보고 있는 연도 (전체면 빈 글). 화면이 요청마다 알려 준다.
 
     def log_message(self, fmt: str, *args: Any) -> None:  # 조용히
         pass
@@ -256,7 +268,13 @@ class Handler(BaseHTTPRequestHandler):
             handler: Optional[Callable[..., Any]] = getattr(self, "api_%s_%s" % (method.lower(), name), None)
             if handler is None:
                 raise ApiError("없는 기능입니다: %s" % path, 404)
-            result = handler(query) if method == "GET" else handler(self._body())
+            if method == "GET":
+                self.year = _year(query.get("year", [""])[0])
+                result = handler(query)
+            else:
+                body = self._body()
+                self.year = _year(body.get("year"))
+                result = handler(body)
             self._json(result if result is not None else {"ok": True})
         except ApiError as exc:
             self._json({"error": str(exc)}, exc.status)
@@ -308,7 +326,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- API: 상태 / 소스 / 스캔 ----------
     def api_get_status(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_post_open(self, body: Dict[str, Any]) -> Dict[str, Any]:
         self.app.open_source(str(body.get("kind", "")), str(body.get("path", "")), bool(body.get("recursive", True)))
@@ -400,18 +418,18 @@ class Handler(BaseHTTPRequestHandler):
             years = [str(y) for y in years]
         # 방금 목록을 읽고 연도를 고른 것이면 목록을 다시 읽지 않는다
         self.app.scanner.start(library, source, self.app.use_ai, years, relist=self.app.scanner.state != "choose")
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_post_scan_prepare(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """목록을 다시 읽고 연도 고르기 화면으로 간다 (‘다시 스캔’)."""
         self.app.prepare()
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_post_scan_skip(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """연도를 고르지 않고 지금까지의 결과를 본다."""
         self.app.need()
         self.app.scanner.skip()
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_post_scan_list_stop(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """목록을 읽는 중이면 여기까지만 읽고 연도 고르기로 넘어간다. (목록이 느린 iCloud)"""
@@ -419,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         snap = self.app.scanner.snapshot()
         if snap["state"] == "running" and snap["phase"] == "list" and source.can_stop_list:
             source.stop_list()
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_post_scan_cancel(self, body: Dict[str, Any]) -> Dict[str, Any]:
         self.app.scanner.cancel()
@@ -445,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.app.scanner.running() and body.get("sim_level"):
             raise ApiError("스캔이 끝난 뒤에 바꿀 수 있습니다.", 409)
         library.set_levels(body.get("bad_level"), body.get("sim_level"))
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_get_options(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         return {
@@ -461,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
         """분류 방법(내용별/기간별), 기간 단위, 직접 정한 기간을 바꾼다."""
         _, library = self.app.need()
         library.set_classify(body.get("scheme"), body.get("unit"), body.get("custom"))
-        return self.app.status()
+        return self.app.status(self.year)
 
     def api_get_periods(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
@@ -472,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         _, library = self.app.need()
         reason = query.get("reason", [""])[0]
         with library.lock:
-            flagged = [it for it in library.alive() if library.reasons(it)]
+            flagged = [it for it in library.alive(self.year) if library.reasons(it)]
             by_reason: Dict[str, int] = {}
             for it in flagged:
                 for r in library.reasons(it):
@@ -491,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
         _, library = self.app.need()
         which = query.get("filter", ["all"])[0]
         with library.lock:
-            groups = list(library.groups)
+            groups = library.groups_in(self.year)
             if which == "todo":
                 groups = [g for g in groups if not library.group_resolved(g)]
             elif which == "done":
@@ -501,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_get_buckets(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
-        return library.bucket_tree()
+        return library.bucket_tree(self.year)
 
     def api_get_items(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
@@ -509,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
         k1 = query.get("k1", [""])[0]
         state = query.get("state", [""])[0]
         with library.lock:
-            items = library.items_in(k0, k1) if (k0 or k1) else library.alive()
+            items = library.items_in(k0, k1, self.year) if (k0 or k1) else library.alive(self.year)
             if state:
                 items = [it for it in items if library.effective(it) == state]
             items.sort(key=sort_key_time)
@@ -519,14 +537,14 @@ class Handler(BaseHTTPRequestHandler):
     def api_get_errors(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
         with library.lock:
-            failed = [it for it in library.items.values() if it.err and not it.gone]
+            failed = [it for it in library.items.values() if it.err and not it.gone and (not self.year or library.year_key(it) == self.year)]
             return {"items": [{"name": it.name or it.key, "reason": it.err} for it in failed[:200]], "total": len(failed)}
 
     # ---------- API: 선택 ----------
     def api_post_decide(self, body: Dict[str, Any]) -> Dict[str, Any]:
         _, library = self.app.need()
         library.decide(body.get("ids") or [], body.get("decision"))
-        return {"counts": library.counts()}
+        return {"counts": library.counts(self.year)}
 
     def api_post_decide_bucket(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """분류 탭: 지금 보고 있는 분류(또는 기간)의 사진을 한 번에 남기기/삭제 예정으로."""
@@ -537,18 +555,18 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("decision") not in ("keep", "delete"):
             raise ApiError("알 수 없는 선택입니다.")
         with library.lock:
-            ids = [it.id for it in library.items_in(k0, k1)]
+            ids = [it.id for it in library.items_in(k0, k1, self.year)]
         changed = library.decide(ids, body.get("decision"))
-        return {"changed": changed, "counts": library.counts()}
+        return {"changed": changed, "counts": library.counts(self.year)}
 
     def api_post_decide_bad(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """잘못 찍힌 사진 전체(또는 한 사유)를 한 번에 남기기/삭제로."""
         _, library = self.app.need()
         reason = body.get("reason") or ""
         with library.lock:
-            ids = [it.id for it in library.alive() if library.reasons(it) and (not reason or reason in library.reasons(it))]
+            ids = [it.id for it in library.alive(self.year) if library.reasons(it) and (not reason or reason in library.reasons(it))]
         library.decide(ids, body.get("decision"))
-        return {"counts": library.counts()}
+        return {"counts": library.counts(self.year)}
 
     def api_post_group(self, body: Dict[str, Any]) -> Dict[str, Any]:
         _, library = self.app.need()
@@ -557,11 +575,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("이 묶음의 사진을 찾을 수 없습니다. ‘다시 스캔’을 눌러 주세요.")
         with library.lock:
             group = next((g for g in library.groups if g["id"] == group_id), None)
-            return {"group": library.group_json(group) if group else None, "counts": library.counts()}
+            return {"group": library.group_json(group) if group else None, "counts": library.counts(self.year)}
 
     def api_post_groups_resolve_all(self, body: Dict[str, Any]) -> Dict[str, Any]:
         _, library = self.app.need()
-        return {"resolved": library.resolve_all_groups(), "counts": library.counts()}
+        return {"resolved": library.resolve_all_groups(year=self.year), "counts": library.counts(self.year)}
 
     def api_post_assign(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """선택한 사진을 다른 분류(내용) 또는 다른 기간으로 직접 옮긴다. key 가 비면 자동 분류로 되돌린다."""
@@ -574,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
             if key and key not in categories.valid_ids():
                 raise ApiError("없는 분류입니다.")
             library.set_category(ids, key or None)
-        return {"counts": library.counts()}
+        return {"counts": library.counts(self.year)}
 
     # ---------- API: 실행 ----------
     def _exclusive(self, name: str, fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
@@ -592,17 +610,19 @@ class Handler(BaseHTTPRequestHandler):
     def api_post_apply_delete(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
         expected = body.get("expected")
-        if expected is not None and int(expected) != len(library.to_delete()):
+        year = self.year  # 연도를 골라 보고 있으면 그 해의 사진만 지운다
+        if expected is not None and int(expected) != len(library.to_delete(year)):
             raise ApiError("삭제할 사진 수가 화면과 다릅니다. 목록을 새로 고친 뒤 다시 확인해 주세요.", 409)
-        result = self._exclusive("삭제", lambda: actions.apply_delete(library, source))
-        result["counts"] = library.counts()
+        result = self._exclusive("삭제", lambda: actions.apply_delete(library, source, year))
+        result["counts"] = library.counts(self.year)
         return result
 
     def api_post_apply_delete_album(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
         if not source.albums:
             raise ApiError("사진 앱 보관함이나 iCloud 사진에서만 쓸 수 있는 기능입니다.")
-        return self._exclusive("앨범에 모으기", lambda: actions.collect_delete_album(library, source))
+        year = self.year
+        return self._exclusive("앨범에 모으기", lambda: actions.collect_delete_album(library, source, year))
 
     def api_post_apply_classify(self, body: Dict[str, Any]) -> Dict[str, Any]:
         source, library = self.app.need_idle()
@@ -611,12 +631,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("적용할 분류를 하나 이상 선택해 주세요.")
         if body.get("scheme") not in (None, library.scheme.mode):
             raise ApiError("분류 방법이 화면과 다릅니다. 목록을 새로 고친 뒤 다시 확인해 주세요.", 409)
+        year = self.year  # 연도를 골라 보고 있으면 그 해의 사진만 분류한다
         if source.albums:
-            result = self._exclusive("분류", lambda: actions.apply_classify_photos(library, source, buckets))
+            result = self._exclusive("분류", lambda: actions.apply_classify_photos(library, source, buckets, year))
         else:
             mode = "copy" if body.get("mode") == "copy" else "move"
-            result = self._exclusive("분류", lambda: actions.apply_classify_folder(library, source, str(body.get("dest") or ""), buckets, mode))
-        result["counts"] = library.counts()
+            result = self._exclusive("분류", lambda: actions.apply_classify_folder(library, source, str(body.get("dest") or ""), buckets, mode, year))
+        result["counts"] = library.counts(self.year)
         return result
 
     def api_post_apply_undo_classify(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -624,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
         if source.kind != "folder":
             raise ApiError("폴더 모드에서만 되돌릴 수 있습니다.")
         result = self._exclusive("되돌리기", lambda: actions.undo_classify(library, source))
-        result["counts"] = library.counts()
+        result["counts"] = library.counts(self.year)
         return result
 
     def api_post_reveal(self, body: Dict[str, Any]) -> Dict[str, Any]:
