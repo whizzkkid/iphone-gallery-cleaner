@@ -13,6 +13,7 @@
 ![macOS 11 이상](https://img.shields.io/badge/macOS-11_%EC%9D%B4%EC%83%81-111111?logo=apple&logoColor=white)
 ![Python 3.9 이상](https://img.shields.io/badge/Python-3.9_%EC%9D%B4%EC%83%81-3776AB?logo=python&logoColor=white)
 ![사진은 내 컴퓨터 밖으로 나가지 않음](https://img.shields.io/badge/%EC%82%AC%EC%A7%84-%EB%82%B4_%EC%BB%B4%ED%93%A8%ED%84%B0_%EB%B0%96%EC%9C%BC%EB%A1%9C_%EB%82%98%EA%B0%80%EC%A7%80_%EC%95%8A%EC%9D%8C-1c9552)
+[![MIT 라이선스](https://img.shields.io/badge/%EB%9D%BC%EC%9D%B4%EC%84%A0%EC%8A%A4-MIT-blue)](LICENSE)
 
 [빠른 시작](#quick-start) · [iCloud 계정으로](#icloud) · [사용 방법](#how-to) · [기간별 분류](#periods) · [안전장치](#safety) · [자주 묻는 질문](#faq)
 
@@ -645,5 +646,11 @@ iCloud 계정 쪽도 같은 방식입니다. `tests/fake_icloud.py` 가 pyicloud
 - iCloud 계정 로그인: [pyicloud](https://github.com/timlaing/pyicloud) (MIT 라이선스)
 - 사진 내용 이해: OpenAI의 CLIP ViT-B/32 모델(MIT 라이선스), [Xenova의 ONNX 변환본](https://huggingface.co/Xenova/clip-vit-base-patch32)
 - 이 문서의 화면 속 사진: [Lorem Picsum](https://picsum.photos)이 제공하는 Unsplash 공개 사진으로 만든 예시이며, 일부는 시연을 위해 일부러 흐리게 만들었습니다. 화면에 보이는 폴더 경로는 예시로 바꿔 표시했습니다.
+
+## 📄 라이선스
+
+[MIT 라이선스](LICENSE)로 공개합니다. 누구나 자유롭게 쓰고, 고치고, 다시 배포할 수 있습니다. 다만 저작권 표시와 라이선스 글은 함께 두어야 하고, 프로그램은 보증 없이 제공됩니다.
+
+Copyright (c) 2026 [whizzkkid](https://github.com/whizzkkid)
 
 <p align="right"><a href="#top">맨 위로 ↑</a></p>
