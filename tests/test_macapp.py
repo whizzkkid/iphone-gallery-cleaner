@@ -135,6 +135,26 @@ def test_launcher_starts_reopens_and_stops(home):
     assert int(read_state(folder / "app.state")["pid"]) != pid
 
 
+def test_launcher_serve_reports_the_address_without_opening_a_browser(home):
+    folder, opened = home
+    first = launcher("serve")
+    assert first.returncode == 0, first.stderr
+    url, how = first.stdout.splitlines()
+    assert how == "started" and url == read_state(folder / "app.state")["url"] and fetch(url) == 200
+    assert launcher("serve").stdout.splitlines() == [url, "running"]     # 켜져 있으면 그대로
+    assert not opened.exists()                                           # 앱이 자기 창에 띄우므로 브라우저는 열지 않는다
+
+    assert launcher("note", "window: could not make the window").returncode == 0
+    assert "앱: window: could not make the window" in (folder / "app.log").read_text(encoding="utf-8")
+    assert launcher("open").returncode == 0 and opened.read_text().split() == [url]   # 창을 못 만들었을 때의 대안
+
+    broken = launcher("serve", GC_PYTHON="/bin/false", GC_START_WAIT="15")
+    assert broken.returncode == 0 and broken.stdout.splitlines() == [url, "running"]
+    assert launcher("stop").returncode == 0
+    broken = launcher("serve", GC_PYTHON="/bin/false", GC_START_WAIT="15")
+    assert broken.returncode == 1 and broken.stdout == "" and "시작하지 못했습니다" in broken.stderr
+
+
 def test_launcher_ignores_a_stale_or_foreign_pid(home):
     folder, _ = home
     (folder / "app.state").write_text("pid=%d\nurl=http://127.0.0.1:9/\n" % os.getpid(), encoding="utf-8")  # 살아 있지만 다른 프로그램
@@ -193,12 +213,21 @@ def test_applet_script_is_ascii_and_balanced():
     code = [line.split("--")[0].strip() for line in source.splitlines()]
     opened = [m.group(1) for line in code for m in [re.match(r"on (\w+)", line)] if m and m.group(1) != "error"]
     closed = [m.group(1) for line in code for m in [re.match(r"end (\w+)$", line)] if m and m.group(1) not in ("try", "if")]
-    assert opened == closed == ["launcherCommand", "showError", "run", "reopen", "idle", "quit"]
+    assert opened == closed == ["launcherCommand", "showError", "windowStore", "appTitle", "loadPage", "makeWindow", "showPage",
+                                "startProgram", "run", "reopen", "idle", "quit"]
     assert sum(line == "try" for line in code) == sum(line == "end try" for line in code) > 0
     assert sum(bool(re.match(r"if .* then$", line)) for line in code) == sum(line == "end if" for line in code) > 0
-    for action in ("start", "open", "alive", "stop", "why"):
+    for action in ("serve", "open", "alive", "stop", "why"):
         assert '" %s"' % action in source
+    assert '" note "' in source
     assert "continue quit" in source and "Contents/Resources/launch" in source
+    # 창에 필요한 것들을 불러오고, 값을 스크립트에 남기지 않는다(끝날 때 자기 자신을 고쳐 쓰지 않게)
+    for needed in ("use scripting additions", 'use framework "AppKit"', 'use framework "WebKit"', "WKWebView", "setReleasedWhenClosed:false"):
+        assert needed in source
+    assert not any(line.startswith(("property ", "global ")) for line in code)
+    # 창을 만들다 실패하면 이유를 적고 브라우저로 연다: showPage 안의 창 관련 호출은 모두 try 안에 있다
+    body = source.split("on showPage(pageURL, isFresh)")[1].split("end showPage")[0]
+    assert body.index("try") < body.index("makeWindow") < body.index("on error errText") < body.index('" note "') < body.index('" open"')
 
 
 # ---------- 앱 만들기 (가짜 macOS 도구로) ----------
@@ -251,7 +280,7 @@ def test_install_builds_the_app_bundle(mac):
     done = install(repo, str(dest))
     assert done.returncode == 0, done.stdout + done.stderr
     app = dest / "갤러리 정리.app"
-    assert str(app) in done.stdout and "더블클릭" in done.stdout
+    assert str(app) in done.stdout and "더블클릭" in done.stdout and "앱 창" in done.stdout
     resources = app / "Contents" / "Resources"
     assert (resources / "Scripts" / "main.scpt").read_bytes() == (MACAPP / "applet.applescript").read_bytes()
     assert (resources / "applet.icns").read_bytes() == (MACAPP / "icon.icns").read_bytes()      # 우리 아이콘으로 바꿈
@@ -261,7 +290,8 @@ def test_install_builds_the_app_bundle(mac):
     from gallery_cleaner import __version__
     for expected in ("-replace CFBundleIdentifier -string io.github.whizzkkid.gallery-cleaner", "-replace CFBundleName -string 갤러리 정리",
                      "-replace CFBundleShortVersionString -string %s" % __version__, "-replace NSPhotoLibraryUsageDescription -string 사진 앱 보관함",
-                     "-replace NSPhotoLibraryAddUsageDescription", "-replace NSAppleEventsUsageDescription", "-remove CFBundleIconName"):
+                     "-replace NSPhotoLibraryAddUsageDescription", "-replace NSAppleEventsUsageDescription", "-remove CFBundleIconName",
+                     '-replace NSAppTransportSecurity -json {"NSAllowsLocalNetworking":true}'):
         assert expected in plutil, expected
     sign = (tmp / "log.codesign").read_text(encoding="utf-8").strip().splitlines()
     assert len(sign) == 1 and sign[0].startswith("--force --sign - ") and sign[0].endswith("갤러리 정리.app")

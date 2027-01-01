@@ -2,7 +2,7 @@
 # 더블클릭으로 실행하는 맥 앱 ‘갤러리 정리.app’을 만든다.   쓰는 법:  ./run.sh app  [넣을 폴더]
 #
 # 만들어지는 앱은 작은 실행기다. 프로그램 본체는 지금 이 폴더에 그대로 있고,
-# 앱은 이 폴더의 프로그램을 켜고 화면(브라우저)을 열고, 끝낼 때 함께 끈다.
+# 앱은 이 폴더의 프로그램을 켜고 자기 창에 화면을 보여 주고, 끝낼 때 함께 끈다.
 # 그래서 이 폴더를 옮기거나 지우면 앱을 다시 만들어야 한다.
 set -e
 
@@ -103,6 +103,8 @@ setkey CFBundleShortVersionString "${VERSION:-0}"
 setkey NSPhotoLibraryUsageDescription "사진 앱 보관함의 사진을 살펴보고, 내가 고른 사진을 삭제하거나 앨범에 담기 위해 필요합니다. 사진은 이 맥 밖으로 나가지 않습니다."
 setkey NSPhotoLibraryAddUsageDescription "분류한 사진을 사진 앱의 앨범에 담기 위해 필요합니다."
 setkey NSAppleEventsUsageDescription "사진 앱이나 Finder에서 해당 사진을 보여 주기 위해 필요합니다."
+# 앱의 창은 이 맥 안에서 도는 프로그램(http://127.0.0.1)의 화면을 보여 준다
+plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true}' "$PLIST" >/dev/null 2>&1 || true
 
 # 내용을 바꿨으므로 이 맥에서 쓰는 서명(ad-hoc)을 다시 한다
 if ! codesign --force --sign - "$NEW" >/dev/null 2>"$WORK/codesign.err"; then
@@ -127,9 +129,10 @@ touch "$APP"
 
 echo ""
 echo "만들었습니다: $APP"
-echo "  - Finder에서 ‘$NAME’을 더블클릭하면 프로그램이 켜지고 브라우저에 화면이 열립니다. Dock에 끌어다 두면 편합니다."
+echo "  - Finder에서 ‘$NAME’을 더블클릭하면 몇 초 뒤 앱 창이 열립니다. Dock에 끌어다 두면 편합니다."
 echo "  - 처음 열 때 폴더나 사진에 접근해도 되는지 묻는 창이 나오면 ‘허용’을 눌러 주세요. (터미널에 허용했던 것과는 따로 묻습니다.)"
-echo "  - 끝낼 때: Dock의 아이콘을 오른쪽 클릭 → 종료. 브라우저 탭만 닫으면 프로그램은 계속 켜져 있습니다."
+echo "  - 창을 닫아도 앱은 켜져 있습니다. Dock의 아이콘을 누르면 창이 다시 나옵니다. 끝낼 때는 ⌘Q, 또는 Dock의 아이콘을 오른쪽 클릭 → 종료."
+echo "  - 앱 창 대신 브라우저가 열린다면 창을 만들지 못한 것입니다. 기록 파일 마지막의 ‘앱: window: …’ 줄을 알려 주세요."
 echo "  - 이 프로그램 폴더를 옮기면 새 위치에서 ./run.sh app 을 다시 실행해 주세요."
 echo "  - 안 열리면: 기록 파일 ~/.gallery-cleaner/app.log 의 마지막 부분을 알려 주세요. ./run.sh 로는 전처럼 쓸 수 있습니다."
 if [ -z "${GC_NO_REVEAL:-}" ]; then

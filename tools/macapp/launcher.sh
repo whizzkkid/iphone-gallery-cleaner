@@ -1,7 +1,9 @@
 #!/bin/bash
 # 갤러리 정리 맥 앱(갤러리 정리.app)이 부르는 실행기.
-#   launcher.sh start   프로그램이 꺼져 있으면 켜고, 화면(브라우저)을 연다
-#   launcher.sh open    화면을 다시 연다 (꺼져 있으면 start 와 같다)
+#   launcher.sh serve   프로그램이 꺼져 있으면 켠다. 첫 줄에 화면 주소, 둘째 줄에 started(방금 켬) 또는 running(켜져 있었음)을 출력한다
+#   launcher.sh start   프로그램이 꺼져 있으면 켜고, 화면을 브라우저로 연다
+#   launcher.sh open    화면을 브라우저로 연다 (꺼져 있으면 start 와 같다)
+#   launcher.sh note 글  기록 파일에 한 줄 남긴다 (앱이 창을 만들지 못했을 때 이유를 적는다)
 #   launcher.sh alive   프로그램이 켜져 있으면 0, 아니면 1
 #   launcher.sh stop    프로그램을 끈다
 #   launcher.sh why     프로그램이 저절로 꺼졌을 때: 예기치 않게 꺼진 것이면 안내 글을 출력한다 (아니면 아무것도 출력하지 않음)
@@ -49,11 +51,8 @@ open_page() {
   "$OPEN" "$url" >/dev/null 2>&1 || fail "브라우저를 열지 못했습니다." "브라우저 주소창에 직접 입력해 주세요: $url"
 }
 
-start() {
-  if alive; then
-    open_page
-    return 0
-  fi
+# 프로그램을 켜고 준비될 때까지 기다린다. 표준 출력에는 아무것도 쓰지 않는다.
+boot() {
   local py="${GC_PYTHON:-}"
   if [ -z "$py" ]; then
     py="$REPO/.venv/bin/python"
@@ -76,7 +75,6 @@ start() {
   local step=0
   while [ "$step" -lt "$WAIT_STEPS" ]; do
     if alive; then
-      open_page
       return 0
     fi
     kill -0 "$child" 2>/dev/null || break
@@ -85,6 +83,30 @@ start() {
   done
   kill "$child" 2>/dev/null
   fail "갤러리 정리를 시작하지 못했습니다." "마지막 기록 ($LOG):" "$(tail -n 6 "$LOG" 2>/dev/null)"
+}
+
+start() {
+  alive || boot
+  open_page
+}
+
+serve() {
+  local how="running"
+  if ! alive; then
+    boot
+    how="started"
+  fi
+  local url
+  url="$(field url)"
+  [ -n "$url" ] || fail "갤러리 정리의 주소를 알 수 없습니다." "앱을 끝냈다가 다시 열어 주세요."
+  echo "$url"
+  echo "$how"
+}
+
+note() {
+  mkdir -p "$DATA" 2>/dev/null
+  echo "--- $(date '+%Y-%m-%d %H:%M:%S') 앱: $*" >> "$LOG" 2>/dev/null
+  return 0
 }
 
 stop() {
@@ -125,9 +147,11 @@ why() {
 
 case "${1:-}" in
   why) why ;;
+  serve) serve ;;
+  note) shift; note "$@" ;;
   start) start ;;
   open) if alive; then open_page; else start; fi ;;
   alive) alive ;;
   stop) stop ;;
-  *) fail "쓰는 법: launcher.sh start | open | alive | stop | why" ;;
+  *) fail "쓰는 법: launcher.sh serve | start | open | alive | stop | why | note 글" ;;
 esac
