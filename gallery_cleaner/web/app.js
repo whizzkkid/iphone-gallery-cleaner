@@ -11,7 +11,7 @@
     options: null,
     view: "",          // welcome | scanning | main
     tab: "bad",
-    year: "",          // 결과를 볼 연도 ("" = 전체, "2024", 날짜 없는 사진은 "none")
+    years: [],         // 결과를 볼 연도들 (비어 있으면 전체. 예: ["2024", "2023"], 날짜 없는 사진은 "none")
     bad: { reason: "", items: [], total: 0, reasons: {} },
     sim: { filter: "todo", groups: [], total: 0 },
     cls: { k0: "", k1: "", items: [], total: 0, selected: new Set(), tree: null },
@@ -63,9 +63,10 @@
   async function api(path, body) {
     const opts = { headers: { "X-Token": TOKEN } };
     // 연도를 골라 보고 있으면 요청마다 알려 준다: 목록·숫자·삭제·분류가 모두 그 해의 사진만 다룬다
-    if (S.year) {
-      if (body !== undefined) body = Object.assign({}, body, { year: S.year });
-      else path += (path.includes("?") ? "&" : "?") + "year=" + encodeURIComponent(S.year);
+    if (S.years.length) {
+      const year = S.years.join(",");
+      if (body !== undefined) body = Object.assign({}, body, { year });
+      else path += (path.includes("?") ? "&" : "?") + "year=" + encodeURIComponent(year);
     }
     if (body !== undefined) {
       opts.method = "POST";
@@ -122,16 +123,23 @@
   // ---------- 상태 갱신 ----------
   const yearLabel = (key) => (key === "none" ? "날짜 없음" : `${key}년`);
 
-  // 상태를 새로 읽는다. 보고 있던 연도에 볼 사진이 없어졌으면(모두 지웠거나 다른 곳을 열었으면) 전체 보기로 돌아간다.
+  // 고른 연도들을 화면의 연도 순서대로 정리한다. 살펴본 연도를 전부 골랐거나 하나도 남지 않았으면 '전체'(빈 목록)다.
+  function tidyYears(picked, known) {
+    const kept = known.filter((k) => picked.includes(k));
+    return kept.length === known.length ? [] : kept;
+  }
+
+  // 상태를 새로 읽는다. 보고 있던 연도에 볼 사진이 없어졌으면(모두 지웠거나 다른 곳을 열었으면) 그 연도는 뺀다.
   async function loadStatus() {
     S.status = await api("status");
     const st = S.status;
-    const scanning = st.scan.state === "running" || st.scan.state === "choose";  // 스캔이 끝나면 그 연도를 보여 주려고 그대로 둔다
-    const years = (st.source && st.years) || [];
-    // 살펴본 연도가 하나뿐이면 연도별로 나눠 볼 것이 없다
-    if (S.year && !scanning && !(years.length > 1 && years.some((y) => y.key === S.year))) {
-      S.year = "";
-      if (st.source) S.status = await api("status");
+    const scanning = st.scan.state === "running" || st.scan.state === "choose";  // 스캔이 끝나면 고른 연도를 보여 주려고 그대로 둔다
+    if (S.years.length && !scanning) {
+      const next = tidyYears(S.years, ((st.source && st.years) || []).map((y) => y.key));
+      if (next.join(",") !== S.years.join(",")) {
+        S.years = next;
+        if (st.source) S.status = await api("status");
+      }
     }
     return S.status;
   }
@@ -155,6 +163,7 @@
 
   function render() {
     closeLightbox();
+    if (S.view !== "main") S.fin.deleteResult = S.fin.classifyResult = null;  // 스캔이나 연도 고르기를 거치면 지난 실행 결과는 지운다
     if (S.view === "welcome") renderWelcome();
     else if (S.view === "scanning") renderScanning();
     else if (S.view === "choose") renderChoose();
@@ -406,7 +415,7 @@
     const seen = ((st.counts || {}).all || {}).total || 0;  // 연도와 상관없이 지금까지 살펴본 사진 수
     const most = Math.max(1, ...years.map((y) => y.pending));
     const label = (y) => yearLabel(y.key);
-    const canView = years.some((y) => y.scanned);  // 이미 살펴본 사진이 있는 연도는 그 해의 결과만 바로 볼 수 있다
+    const canView = years.some((y) => y.scanned);  // 이미 살펴본 사진이 있는 연도는 다시 골라 함께 보거나, 그 해의 결과만 바로 볼 수 있다
     // 처음 고른 상태: 전부 해도 금방이면 전체, 오래 걸리면 가장 최근 연도만
     const todo = years.filter((y) => y.pending);
     const quick = pending * sec <= 180;
@@ -420,7 +429,7 @@
     app.innerHTML = "";
     const root = el(`<div class="choose">
       <h1>어느 해의 사진을 살펴볼까요?</h1>
-      <p class="lead">사진 <b>${num(total)}장</b>을 찾았습니다${seen ? ` (이미 살펴본 사진 ${num(seen)}장)` : ""}. 한꺼번에 하면 오래 걸릴 수 있으니 <b>연도를 골라서</b> 살펴보세요. 고르지 않은 연도는 나중에 이어서 할 수 있습니다.${canView ? " 이미 살펴본 연도는 <b>결과 보기</b>를 누르면 그 해의 결과만 다시 볼 수 있습니다." : ""}</p>
+      <p class="lead">사진 <b>${num(total)}장</b>을 찾았습니다${seen ? ` (이미 살펴본 사진 ${num(seen)}장)` : ""}. 한꺼번에 하면 오래 걸릴 수 있으니 <b>연도를 골라서</b> 살펴보세요. 고르지 않은 연도는 나중에 이어서 할 수 있습니다.${canView ? " <b>이미 살펴본 연도도 함께 체크하면</b> 새로 살펴본 해와 같이 결과를 볼 수 있고, <b>결과 보기</b>를 누르면 그 해의 결과만 바로 봅니다." : ""}</p>
       ${st.scan.warning ? `<div class="banner">⚠️ <span>${esc(st.scan.warning)}</span></div>` : ""}
       <div class="year-tools">
         <button class="btn small" id="yr-all">전체 선택</button>
@@ -430,7 +439,7 @@
       </div>
       <div class="years ${canView ? "has-view" : ""}" id="yr-list">
         ${years.map((y) => `<label class="year ${y.pending ? "" : "finished"}">
-          <input type="checkbox" data-year="${esc(y.key)}" ${y.pending ? "" : "disabled"} ${checked.has(y.key) ? "checked" : ""}>
+          <input type="checkbox" data-year="${esc(y.key)}" ${y.pending || y.scanned ? "" : "disabled"} ${checked.has(y.key) ? "checked" : ""}>
           <span class="yr-name">${label(y)}${plan.partial_year && y.key === plan.partial_year ? `<small class="yr-part">일부만 읽음</small>` : ""}</span>
           <span class="yr-count">${y.pending ? `${num(y.pending)}장` : `${num(y.total)}장`}${y.pending && y.pending < y.total ? `<small>전체 ${num(y.total)}장 중 남은 사진</small>` : ""}</span>
           <span class="yr-bar"><i style="width:${y.pending ? Math.max(2, Math.round((y.pending / most) * 100)) : 0}%"></i></span>
@@ -453,17 +462,24 @@
       b.onclick = async (e) => {
         e.preventDefault();
         b.disabled = true;
-        S.year = b.dataset.view; S.tab = "bad";
+        S.years = [b.dataset.view]; S.tab = "bad";
         try { await api("scan/skip", {}); await refresh(); } catch (err) { fail(err); b.disabled = false; }
       };
     });
+    // 고른 연도 = 결과에서 볼 연도. 그중 아직 살펴보지 않은 사진만 새로 스캔하고, 이미 살펴본 사진은 그대로 함께 보여 준다.
+    const pickedYears = () => years.filter((y) => { const b = boxes.find((x) => x.dataset.year === y.key); return b && b.checked && !b.disabled; });
     const sync = () => {
-      const picked = years.filter((y) => y.pending && boxes.find((b) => b.dataset.year === y.key).checked);
-      const count = picked.reduce((n, y) => n + y.pending, 0);
-      root.querySelector("#yr-sum").innerHTML = picked.length
-        ? `<b>${num(count)}장</b> 선택 · 예상 <b>${estimate(count * sec) || "곧 끝남"}</b>`
-        : "살펴볼 연도를 골라 주세요";
-      root.querySelector("#yr-start").disabled = !picked.length;
+      const picked = pickedYears();
+      const count = picked.reduce((n, y) => n + y.pending, 0);                 // 새로 스캔할 사진
+      const already = picked.reduce((n, y) => n + (y.scanned || 0), 0);        // 이미 살펴본 사진
+      root.querySelector("#yr-sum").innerHTML = !picked.length
+        ? "살펴볼 연도를 골라 주세요"
+        : count
+          ? `<b>${num(count)}장</b> 선택 · 예상 <b>${estimate(count * sec) || "곧 끝남"}</b>${already ? `<small>이미 살펴본 ${num(already)}장과 함께 봅니다</small>` : ""}`
+          : `이미 살펴본 <b>${num(already)}장</b>의 결과를 봅니다`;
+      const start = root.querySelector("#yr-start");
+      start.disabled = !picked.length;
+      start.textContent = picked.length && !count ? "결과 보기" : "스캔 시작";
       boxes.forEach((b) => b.closest(".year").classList.toggle("picked", b.checked));
     };
     boxes.forEach((b) => { b.onchange = sync; });
@@ -471,14 +487,18 @@
     root.querySelector("#yr-none").onclick = () => { boxes.forEach((b) => { b.checked = false; }); sync(); };
     root.querySelector("#yr-start").onclick = async (e) => {
       e.currentTarget.disabled = true;
-      const picked = boxes.filter((b) => b.checked && !b.disabled).map((b) => b.dataset.year);
-      const before = S.year;
-      S.year = picked.length === 1 ? picked[0] : "";  // 한 해만 골랐으면 스캔이 끝난 뒤 그 해의 결과를 보여 준다
-      try { await api("scan", { years: picked }); await refresh(); }
-      catch (err) { S.year = before; fail(err); sync(); }
+      const picked = pickedYears();
+      const todo = picked.filter((y) => y.pending).map((y) => y.key);
+      const before = S.years;
+      S.years = picked.map((y) => y.key);  // 스캔이 끝나면 고른 연도들의 결과를 보여 준다 (전부 골랐으면 전체)
+      try {
+        if (todo.length) await api("scan", { years: todo });
+        else await api("scan/skip", {});     // 새로 스캔할 것이 없으면 바로 결과로
+        await refresh();
+      } catch (err) { S.years = before; fail(err); sync(); }
     };
     const skip = root.querySelector("#yr-skip");
-    if (skip) skip.onclick = async () => { S.year = ""; try { await api("scan/skip", {}); await refresh(); } catch (e) { fail(e); } };
+    if (skip) skip.onclick = async () => { S.years = []; try { await api("scan/skip", {}); await refresh(); } catch (e) { fail(e); } };
     const close = root.querySelector("#yr-close");
     if (close) close.onclick = async () => { try { await api("close", {}); await refresh(); } catch (e) { fail(e); } };
     sync();
@@ -533,7 +553,8 @@
     switchTab(S.tab);
   }
 
-  // 결과를 연도별로 보기: 살펴본 사진이 있는 연도가 둘 이상이면 위쪽에 연도 칩을 보여 준다
+  // 결과를 연도별로 보기: 살펴본 사진이 있는 연도가 둘 이상이면 위쪽에 연도 칩을 보여 준다.
+  // 연도 칩은 누를 때마다 켜지고 꺼져서 여러 해를 함께 볼 수 있다. 하나도 켜지 않은 것이 '전체'.
   function renderYearBar() {
     const bar = document.getElementById("yearbar");
     if (!bar) return;
@@ -541,15 +562,20 @@
     bar.hidden = years.length < 2;
     if (bar.hidden) { bar.innerHTML = ""; return; }
     const all = years.reduce((n, y) => n + y.count, 0);
-    const chip = (key, label, count) => `<button class="chip ${S.year === key ? "active" : ""}" data-year="${esc(key)}" aria-pressed="${S.year === key}">${label} <b>${num(count)}</b></button>`;
-    bar.innerHTML = `<span class="yb-label">연도별로 보기</span><div class="chips">${chip("", "전체", all)}${years.map((y) => chip(y.key, yearLabel(y.key), y.count)).join("")}</div>`;
+    const on = (key) => (key === "" ? !S.years.length : S.years.includes(key));
+    const chip = (key, label, count) => `<button class="chip ${on(key) ? "active" : ""}" data-year="${esc(key)}" aria-pressed="${on(key)}">${label} <b>${num(count)}</b></button>`;
+    bar.innerHTML = `<span class="yb-label">연도별로 보기</span><div class="chips">${chip("", "전체", all)}${years.map((y) => chip(y.key, yearLabel(y.key), y.count)).join("")}</div>`
+      + (years.length > 2 ? `<span class="yb-hint">여러 해를 함께 고를 수 있습니다</span>` : "");
     const active = bar.querySelector(".chip.active");
     if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
+  // 연도 칩을 눌렀다: '전체'는 모두 끄고, 연도는 켜져 있으면 끄고 꺼져 있으면 켠다
   async function setYear(key) {
-    if (key === S.year) return;
-    S.year = key;
+    const known = ((S.status && S.status.years) || []).map((y) => y.key);
+    const next = key === "" ? [] : tidyYears(S.years.includes(key) ? S.years.filter((k) => k !== key) : S.years.concat(key), known);
+    if (next.join(",") === S.years.join(",")) return;
+    S.years = next;
     S.bad.reason = "";
     S.fin.deleteResult = S.fin.classifyResult = null;  // 다른 연도에서 한 일의 결과는 보여 주지 않는다
     try { await refresh(); } catch (e) { return fail(e); }
@@ -1189,8 +1215,11 @@
         </div>`).join("");
     const c = st.counts;
     // 연도를 골라 보고 있으면 그 해의 사진만 지우고 분류한다. 그 사실을 버튼과 확인 창에 분명히 적는다.
-    const scopeName = S.year ? (S.year === "none" ? "날짜 없는 사진" : `${S.year}년 사진`) : "";
-    const others = S.year ? Math.max(0, ((c.all || {}).to_delete || 0) - c.to_delete) : 0;
+    const scopeName = !S.years.length ? ""
+      : S.years.length === 1 ? (S.years[0] === "none" ? "날짜 없는 사진" : `${S.years[0]}년 사진`)
+        : S.years.length <= 3 ? `${S.years.map(yearLabel).join("·")} 사진`
+          : `고른 ${num(S.years.length)}개 연도의 사진`;
+    const others = S.years.length ? Math.max(0, ((c.all || {}).to_delete || 0) - c.to_delete) : 0;
     const keepTotal = F.buckets.reduce((a, x) => a + x.keep, 0);
     const usesPeriod = tree.dims.includes("period");
     const method = S.options.schemes[tree.scheme] + (usesPeriod ? ` · ${S.options.units[tree.unit]}` : "");

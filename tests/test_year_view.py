@@ -79,6 +79,16 @@ def test_library_counts_and_lists_by_year(root):
     assert (y2024["total"], y2024["bad"], y2024["bad_delete"], y2024["groups"], y2024["to_delete"]) == (2, 1, 1, 0, 1)
     assert y2024["to_delete_bytes"] == os.path.getsize(str(root / "N1.PNG"))
 
+    # 여러 해를 함께: 쉼표로 이은 글이나 목록
+    assert names(library.alive("2024,2022")) == ["A1.JPG", "A2.JPG", "AB1.JPG", "AB2.JPG", "C1.JPG", "N1.PNG"]
+    assert library.alive(["2023", "2022"]) == library.alive("2022,2023") and len(library.alive("2022,2023")) == 7
+    assert len(library.groups_in("2022,2023")) == 2 and len(library.groups_in("2024,2023")) == 1
+    both = library.counts("2024,2023")
+    assert (both["total"], both["bad"], both["groups"], both["to_delete"], both["errors"], both["all"]) == (5, 1, 1, 1, 1, everything)
+    assert library.counts("2024,2023,2022")["total"] == 9 and names(library.to_delete("2022,2024")) == ["N1.PNG"]
+    assert library.in_years(library.alive("2023")[0], "2024,2023") and not library.in_years(library.alive("2023")[0], "2024")
+    assert sum(node["count"] for node in library.bucket_tree("2024,2022")["nav"]) == 6
+
     # 분류 목록과 연도 고르기 화면의 숫자
     assert sum(node["count"] for node in library.bucket_tree("2023")["nav"]) == 3
     assert sum(node["count"] for node in library.bucket_tree()["nav"]) == 9
@@ -134,8 +144,18 @@ def test_api_shows_one_year(api, root):
     assert sum(node["count"] for node in api.call("buckets?year=2024")["nav"]) == 2
     assert api.call("errors?year=2023")["total"] == 1 and api.call("errors?year=2022")["total"] == 0 and api.call("errors")["total"] == 1
 
+    # 여러 해를 함께 볼 수 있다 (최근 연도부터, 같은 해를 두 번 적어도 한 번만)
+    status = api.call("status?year=2022,2024,2022")
+    assert status["year"] == "2024,2022" and status["counts"]["total"] == 6 and status["counts"]["to_delete"] == 1
+    assert names(api.call("items?year=2023,2024")["items"]) == ["B1.JPG", "BB1.JPG", "BB2.JPG", "C1.JPG", "N1.PNG"]
+    assert api.call("groups?filter=all&year=2022,2023")["total"] == 2 and api.call("groups?filter=all&year=2024,2023")["total"] == 1
+    assert api.call("bad?year=2022,2023")["total"] == 0 and api.call("bad?year=2022,2024")["total"] == 1
+    assert api.call("errors?year=2022,2023")["total"] == 1 and api.call("errors?year=2022,2024")["total"] == 0
+    assert api.call("decide", {"ids": [], "decision": "keep", "year": ["2023", "2022"]})["counts"]["total"] == 7
+
     # 연도는 숫자 네 자리까지(또는 날짜 없음)만 받는다
     assert api.call("status?year=20x4")["http"] == 400
+    assert api.call("status?year=2024,20x3")["http"] == 400
     assert api.call("decide", {"ids": [], "decision": "keep", "year": "../2024"})["http"] == 400
     assert api.call("status?year=none")["counts"]["total"] == 0
 
@@ -156,6 +176,19 @@ def test_api_decides_and_deletes_only_the_chosen_year(api, root):
     assert (deleted["counts"]["total"], deleted["counts"]["to_delete"], deleted["counts"]["all"]["to_delete"]) == (3, 0, 1)
     assert len(list(root.glob("AB*.JPG"))) == 1 and (root / "N1.PNG").exists()  # 다른 해의 삭제 예정 사진은 그대로
     assert [(y["key"], y["count"], y["delete"]) for y in api.call("status")["years"]] == [("2024", 2, 1), ("2023", 3, 0), ("2022", 3, 0)]
+
+    # 두 해를 함께 보며 지우기: 그 두 해의 삭제 예정만 지운다
+    c1 = next(i for i in api.call("items?year=2024")["items"] if i["name"] == "C1.JPG")
+    b1 = next(i for i in api.call("items?year=2023")["items"] if i["name"] == "B1.JPG")
+    a1 = next(i for i in api.call("items?year=2022")["items"] if i["name"] == "A1.JPG")
+    marked = api.call("decide", {"ids": [c1["id"], b1["id"], a1["id"]], "decision": "delete", "year": "2023,2022"})
+    assert marked["counts"]["to_delete"] == 2 and marked["counts"]["all"]["to_delete"] == 4
+    assert api.call("apply/delete", {"year": "2023,2022", "expected": 4})["http"] == 409
+    deleted = api.call("apply/delete", {"year": "2023,2022", "expected": 2})
+    assert deleted.get("deleted") == 2, deleted
+    assert not (root / "B1.JPG").exists() and not (root / "A1.JPG").exists() and (root / "C1.JPG").exists() and (root / "N1.PNG").exists()
+    assert deleted["counts"]["all"]["to_delete"] == 2
+    api.call("decide", {"ids": [c1["id"]], "decision": "keep"})
 
     # '모두 남기기'도 그 해의 사진만 바꾼다
     assert api.call("decide-bad", {"reason": "", "decision": "keep", "year": "2022"})["counts"]["all"]["to_delete"] == 1
@@ -197,3 +230,13 @@ def test_api_year_rows_say_how_many_photos_can_be_viewed(api, root):
     # '결과 보기': 연도를 고른 채로 결과 화면으로
     status = api.call("scan/skip", {"year": "2022"})
     assert status["scan"]["state"] == "done" and status["year"] == "2022" and status["counts"]["total"] == 4
+
+    # 이미 살펴본 해(2022)와 아직 안 살펴본 해(2024)를 함께 고른다: 2024년만 새로 스캔하고, 결과는 두 해를 함께 본다
+    api.call("scan/prepare", {})
+    api.settle()
+    api.call("scan", {"years": ["2024"], "year": "2024,2022"})
+    status = api.settle()
+    assert status["scan"]["state"] == "done"
+    status = api.call("status?year=2024,2022")
+    assert status["counts"]["total"] == 6 and [(y["key"], y["count"]) for y in status["years"]] == [("2024", 2), ("2022", 4)]
+    assert status["counts"]["all"]["pending"] == 4  # 2023년은 그대로 남아 있다

@@ -35,10 +35,19 @@ class Library:
         self.regroup()
 
     # ---------- 기본 조회 ----------
-    def alive(self, year: str = "") -> List[Item]:
-        """분석이 끝났고 아직 지워지지 않은 사진들. year 를 주면 그 해에 찍은 사진만."""
+    def alive(self, year: Any = "") -> List[Item]:
+        """분석이 끝났고 아직 지워지지 않은 사진들. year 를 주면 그 해(들)에 찍은 사진만.
+
+        year 는 이 파일 어디서나 같은 뜻이다: 빈 값이면 전체, '2024' 는 한 해, '2024,2023' 이나 목록은 여러 해.
+        """
         out = [it for it in self.items.values() if not it.gone and it.ver and not it.err]
-        return [it for it in out if self.year_key(it) == year] if year else out
+        scope = year_scope(year)
+        return [it for it in out if self.year_key(it) in scope] if scope else out
+
+    def in_years(self, item: Item, year: Any = "") -> bool:
+        """이 사진이 보고 있는 연도(들)에 드는지. 연도를 고르지 않았으면 언제나 참."""
+        scope = year_scope(year)
+        return not scope or self.year_key(item) in scope
 
     def needs_scan(self, item: Item, with_ai: bool = True) -> bool:
         """아직 분석하지 않았거나, 읽지 못했거나, (AI를 쓰는데) AI 벡터가 없는 사진."""
@@ -81,11 +90,12 @@ class Library:
                     row["delete"] += 1
         return sorted(rows.values(), key=_year_order)
 
-    def groups_in(self, year: str = "") -> List[Dict[str, Any]]:
-        """비슷한 사진 묶음. year 를 주면 그 해의 사진이 한 장이라도 든 묶음만 (묶음은 통째로 보여 준다)."""
-        if not year:
+    def groups_in(self, year: Any = "") -> List[Dict[str, Any]]:
+        """비슷한 사진 묶음. year 를 주면 그 해(들)의 사진이 한 장이라도 든 묶음만 (묶음은 통째로 보여 준다)."""
+        scope = year_scope(year)
+        if not scope:
             return list(self.groups)
-        return [g for g in self.groups if any(i in self.items and self.year_key(self.items[i]) == year for i in g["members"])]
+        return [g for g in self.groups if any(i in self.items and self.year_key(self.items[i]) in scope for i in g["members"])]
 
     def speed(self, with_ai: bool = True) -> Optional[float]:
         """지난 스캔에서 잰 속도(사진 1장에 걸린 초). 없으면 None."""
@@ -135,7 +145,7 @@ class Library:
             return item.decision
         return "delete" if self.reasons(item) else "keep"
 
-    def to_delete(self, year: str = "") -> List[Item]:
+    def to_delete(self, year: Any = "") -> List[Item]:
         return [it for it in self.alive(year) if self.effective(it) == "delete"]
 
     # ---------- 설정 ----------
@@ -202,7 +212,7 @@ class Library:
         sorters = [self._dim_sort(dim) for dim in self.scheme.dims]
         return sorted(buckets, key=lambda keys: [sort(key) for sort, key in zip(sorters, keys)])
 
-    def bucket_tree(self, year: str = "") -> Dict[str, Any]:
+    def bucket_tree(self, year: Any = "") -> Dict[str, Any]:
         """화면용: 첫째 기준으로 나눈 목록과, (기준이 둘이면) 그 안에서 둘째 기준으로 나눈 목록."""
         with self.lock:
             dims = self.scheme.dims
@@ -241,7 +251,7 @@ class Library:
                 targets = [self._dim_meta("period", key) for key in self._dim_order("period", keys)]
             return {"scheme": self.scheme.mode, "unit": self.scheme.unit, "dims": list(dims), "nav": nav, "targets": targets}
 
-    def items_in(self, k0: str = "", k1: str = "", year: str = "") -> List[Item]:
+    def items_in(self, k0: str = "", k1: str = "", year: Any = "") -> List[Item]:
         """분류 목록에서 고른 곳(k0, 그 안의 k1)에 든 사진."""
         out = []
         for it in self.alive(year):
@@ -411,7 +421,7 @@ class Library:
             self.store.save(members)
             return True
 
-    def resolve_all_groups(self, only_unresolved: bool = True, year: str = "") -> int:
+    def resolve_all_groups(self, only_unresolved: bool = True, year: Any = "") -> int:
         count = 0
         with self.lock:
             for group in self.groups_in(year):
@@ -476,14 +486,15 @@ class Library:
             "items": [self.item_json(it) for it in members],
         }
 
-    def counts(self, year: str = "") -> Dict[str, Any]:
-        """화면에 보여 줄 숫자. year 를 주면 그 해의 사진만 센다. 'all' 은 언제나 전체 연도의 숫자."""
+    def counts(self, year: Any = "") -> Dict[str, Any]:
+        """화면에 보여 줄 숫자. year 를 주면 그 해(들)의 사진만 센다. 'all' 은 언제나 전체 연도의 숫자."""
         with self.lock:
+            scope = year_scope(year)
             everything = self.alive()
-            alive = [it for it in everything if self.year_key(it) == year] if year else everything
+            alive = [it for it in everything if self.year_key(it) in scope] if scope else everything
             present = [it for it in self.items.values() if not it.gone]
-            mine = [it for it in present if self.year_key(it) == year] if year else present
-            groups = self.groups_in(year)
+            mine = [it for it in present if self.year_key(it) in scope] if scope else present
+            groups = self.groups_in(scope)
             bad = [it for it in alive if self.reasons(it)]
             deletions = [it for it in alive if self.effective(it) == "delete"]
             unresolved = sum(1 for g in groups if not self.group_resolved(g))
@@ -508,7 +519,7 @@ class Library:
                 "all": {
                     "total": len(everything),
                     "pending": sum(1 for it in present if not it.ver),
-                    "to_delete": len(deletions) if not year else sum(1 for it in everything if self.effective(it) == "delete"),
+                    "to_delete": len(deletions) if not scope else sum(1 for it in everything if self.effective(it) == "delete"),
                 },
             }
 
@@ -516,10 +527,22 @@ class Library:
         self.store.close()
 
 
-def _year_order(row: Dict[str, Any]) -> Tuple[bool, int]:
-    """연도 목록의 순서: 최근 연도부터, 날짜 없는 사진은 맨 뒤."""
-    key = row["key"]
+def year_sort(key: str) -> Tuple[bool, int]:
+    """연도의 순서: 최근 연도부터, 날짜 없는 사진은 맨 뒤."""
     return (key == periods.NO_DATE, -int(key) if key.isdigit() else 0)
+
+
+def _year_order(row: Dict[str, Any]) -> Tuple[bool, int]:
+    return year_sort(row["key"])
+
+
+def year_scope(year: Any) -> frozenset:
+    """보고 있는 연도들. 빈 값이면 전체(빈 집합). '2024' 는 한 해, '2024,2023' 이나 목록은 여러 해."""
+    if not year:
+        return frozenset()
+    if isinstance(year, str):
+        return frozenset(part for part in year.split(",") if part)
+    return frozenset(str(part) for part in year)
 
 
 def sort_key_time(item: Item) -> float:

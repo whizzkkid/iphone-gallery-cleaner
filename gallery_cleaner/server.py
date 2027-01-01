@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, actions, categories, clipmodel, grouping, imaging, paths, periods, quality
-from .library import Library, sort_key_time
+from .library import Library, sort_key_time, year_sort
 from .scanner import Scanner
 from .sources.base import Source, SourceError
 from .sources.folder import FolderSource
@@ -190,18 +190,25 @@ def _page(items: List[Any], query: Dict[str, List[str]], default_limit: int = 12
 
 
 def _year(value: Any) -> str:
-    """요청에 든 '보고 있는 연도'. 비어 있으면 전체. 예: '2024', 날짜 없는 사진은 'none'."""
-    text = str(value or "")
-    if text and text != periods.NO_DATE and not (text.isascii() and text.isdigit() and len(text) <= 4):
+    """요청에 든 '보고 있는 연도'. 비어 있으면 전체. 한 해는 '2024', 여러 해는 '2024,2023', 날짜 없는 사진은 'none'.
+
+    최근 연도부터 쉼표로 이은 글로 돌려준다 (같은 연도를 두 번 적어도 한 번만).
+    """
+    parts = [str(v) for v in value] if isinstance(value, (list, tuple)) else str(value or "").split(",")
+    parts = sorted({part for part in parts if part}, key=year_sort)
+    if len(parts) > 400:
         raise ApiError("알 수 없는 연도입니다.")
-    return text
+    for part in parts:
+        if part != periods.NO_DATE and not (part.isascii() and part.isdigit() and len(part) <= 4):
+            raise ApiError("알 수 없는 연도입니다.")
+    return ",".join(parts)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "GalleryCleaner/" + __version__
     protocol_version = "HTTP/1.1"
     app: App = None  # type: ignore[assignment]
-    year = ""  # 이 요청이 보고 있는 연도 (전체면 빈 글). 화면이 요청마다 알려 준다.
+    year = ""  # 이 요청이 보고 있는 연도 (전체면 빈 글, 여러 해면 쉼표로 이은 글). 화면이 요청마다 알려 준다.
 
     def log_message(self, fmt: str, *args: Any) -> None:  # 조용히
         pass
@@ -537,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_get_errors(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         _, library = self.app.need()
         with library.lock:
-            failed = [it for it in library.items.values() if it.err and not it.gone and (not self.year or library.year_key(it) == self.year)]
+            failed = [it for it in library.items.values() if it.err and not it.gone and library.in_years(it, self.year)]
             return {"items": [{"name": it.name or it.key, "reason": it.err} for it in failed[:200]], "total": len(failed)}
 
     # ---------- API: 선택 ----------
