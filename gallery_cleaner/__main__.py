@@ -9,12 +9,16 @@ import threading
 import unicodedata
 import webbrowser
 
-from . import __version__
+from . import __version__, paths
 
 
 def doctor() -> int:
     """환경 점검: 맥에서 문제가 생겼을 때 어디가 막혔는지 보여 준다."""
     print("갤러리 정리 %s 환경 점검" % __version__)
+    if paths.bundle_dir():
+        print("- 실행 방식: 내려받아 쓰는 맥 앱 (파이썬과 구성 요소가 앱 안에 들어 있습니다)")
+        print("  (참고) 이 점검은 터미널에서 돌기 때문에 아래의 ‘사진 앱 권한’은 터미널의 권한입니다.")
+        print("         앱의 권한은 시스템 설정 → 개인정보 보호 및 보안 → 사진 에서 ‘갤러리 정리’를 확인하세요.")
     print("- 파이썬:", sys.version.split()[0], "/", platform.platform())
     if sys.platform == "darwin":
         try:
@@ -164,12 +168,17 @@ def _check_photo_loading(source, entries) -> str:
         print("  [주의] %d장 중 %d장은 iCloud에서 원본을 받아 와야만 읽을 수 있습니다." % (count, fetched))
         print("         아래처럼 실행하면 그런 사진의 원본을 받아 가며 분석합니다. 사진마다 원본(몇 MB)을 받으므로 시간과 데이터가 많이 듭니다.")
         print("           ./run.sh --photos --download-originals")
+        if paths.bundle_dir():
+            print("         내려받아 쓰는 맥 앱에는 이 옵션이 없습니다. 프로그램 폴더를 받아 ./run.sh 로 실행하는 방법에서 쓸 수 있습니다.")
         return "caution"
     if small:
         print("  [주의] %d장 중 %d장은 작은 미리보기만 얻었습니다. 그 사진들은 흐림 판정에서 빠집니다." % (count, small))
     else:
         print("  [OK] 사진 %d장을 모두 불러왔습니다." % count)
-    print("         ./run.sh --photos 로 실행하면 됩니다.")
+    if paths.bundle_dir():
+        print("         ‘갤러리 정리’ 앱을 열고 ‘사진 앱 보관함’을 고르면 됩니다.")
+    else:
+        print("         ./run.sh --photos 로 실행하면 됩니다.")
     return "caution" if small else "ok"
 
 

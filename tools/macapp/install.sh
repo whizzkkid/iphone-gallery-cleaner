@@ -8,9 +8,7 @@ set -e
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$REPO/tools/macapp"
-NAME="갤러리 정리"
-BUNDLE_ID="io.github.whizzkkid.gallery-cleaner"
-MARK="gallery-cleaner-launcher"      # 우리가 만든 앱인지 알아보는 표시
+. "$HERE/applet.sh"      # NAME, BUNDLE_ID, MARK, make_applet, sign_app
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "맥 앱은 macOS에서만 만들 수 있습니다. 이 컴퓨터에서는 ./run.sh 로 실행하세요."
@@ -64,7 +62,7 @@ trap 'rm -rf "$WORK"' EXIT
 NEW="$WORK/$NAME.app"
 
 echo "앱을 만드는 중입니다…"
-if ! osacompile -s -o "$NEW" "$HERE/applet.applescript"; then
+if ! make_applet "$NEW" "$VERSION"; then
   echo "앱을 만들지 못했습니다. 위에 나온 오류 글을 알려 주시면 원인을 찾는 데 도움이 됩니다."
   exit 1
 fi
@@ -86,28 +84,8 @@ exec /bin/bash "\$REPO/tools/macapp/launcher.sh" "\$@"
 STUB
 chmod 755 "$NEW/Contents/Resources/launch"
 
-# 아이콘
-if [ -f "$HERE/icon.icns" ]; then
-  cp "$HERE/icon.icns" "$NEW/Contents/Resources/applet.icns"
-  rm -f "$NEW/Contents/Resources/Assets.car"
-  plutil -remove CFBundleIconName "$NEW/Contents/Info.plist" >/dev/null 2>&1 || true
-fi
-
-# 이름과, 접근 허용을 물을 때 보여 줄 설명
-PLIST="$NEW/Contents/Info.plist"
-setkey() { plutil -replace "$1" -string "$2" "$PLIST"; }
-setkey CFBundleIdentifier "$BUNDLE_ID"
-setkey CFBundleName "$NAME"
-setkey CFBundleDisplayName "$NAME"
-setkey CFBundleShortVersionString "${VERSION:-0}"
-setkey NSPhotoLibraryUsageDescription "사진 앱 보관함의 사진을 살펴보고, 내가 고른 사진을 삭제하거나 앨범에 담기 위해 필요합니다. 사진은 이 맥 밖으로 나가지 않습니다."
-setkey NSPhotoLibraryAddUsageDescription "분류한 사진을 사진 앱의 앨범에 담기 위해 필요합니다."
-setkey NSAppleEventsUsageDescription "사진 앱이나 Finder에서 해당 사진을 보여 주기 위해 필요합니다."
-# 앱의 창은 이 맥 안에서 도는 프로그램(http://127.0.0.1)의 화면을 보여 준다
-plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true}' "$PLIST" >/dev/null 2>&1 || true
-
 # 내용을 바꿨으므로 이 맥에서 쓰는 서명(ad-hoc)을 다시 한다
-if ! codesign --force --sign - "$NEW" >/dev/null 2>"$WORK/codesign.err"; then
+if ! sign_app "$NEW" "$WORK/codesign.err"; then
   echo "(참고) 앱에 서명하지 못했습니다. 그대로 열리는 경우가 많지만, 안 열리면 아래 글을 알려 주세요."
   sed 's/^/    /' "$WORK/codesign.err"
 fi

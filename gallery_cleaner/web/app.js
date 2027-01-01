@@ -617,7 +617,7 @@
       await dialog({
         title: `읽지 못한 파일 ${num(r.total)}개`,
         html: `<p>${(S.status.source || {}).kind === "photos"
-          ? "사진 앱에서 불러오지 못한 사진입니다. 이 사진들은 건드리지 않습니다. 대부분이 여기에 있다면 터미널에서 <code>./run.sh doctor</code> 를 실행해 원인을 확인해 주세요."
+          ? `사진 앱에서 불러오지 못한 사진입니다. 이 사진들은 건드리지 않습니다. 대부분이 여기에 있다면 터미널에서 <code>${esc(S.status.doctor || "./run.sh doctor")}</code> 를 실행해 원인을 확인해 주세요.`
           : (S.status.source || {}).kind === "icloud"
             ? "iCloud에서 받지 못한 사진입니다. 이 사진들은 건드리지 않습니다. ‘연도 선택 · 다시 스캔’을 누르면 다시 받아 봅니다."
           : "손상되었거나 지원하지 않는 형식의 파일입니다. 이 파일들은 건드리지 않습니다."}</p><div class="list">${r.items.map((i) => `<div><b>${esc(i.name)}</b> — ${esc(i.reason)}</div>`).join("")}</div>`,

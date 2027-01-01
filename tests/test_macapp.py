@@ -207,6 +207,114 @@ def test_launcher_explains_failures(home, tmp_path):
 
 
 # ---------- 앱 스크립트 (애플스크립트) ----------
+# ---------- 내려받아 쓰는 독립 실행형 앱: 실행기가 앱 안의 파이썬을 쓴다 ----------
+def make_bundle(tmp_path: Path) -> Path:
+    """앱의 Contents/Resources 폴더를 흉내 낸다: python/bin/python3 가 지금의 파이썬을 부른다."""
+    bundle = tmp_path / "갤러리 정리.app" / "Contents" / "Resources"
+    (bundle / "python" / "bin").mkdir(parents=True)
+    python = bundle / "python" / "bin" / "python3"
+    python.write_text('#!/bin/sh\nexec "%s" "$@"\n' % sys.executable, encoding="utf-8")
+    python.chmod(0o755)
+    return bundle
+
+
+def page_status(url: str) -> dict:
+    import json
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    page = opener.open(url, timeout=10).read().decode("utf-8")
+    token = re.search(r'window\.GC_TOKEN = "([^"]+)"', page).group(1)
+    request = urllib.request.Request(url.split("?")[0].rstrip("/") + "/api/status", headers={"X-Token": token})
+    return json.loads(opener.open(request, timeout=10).read().decode("utf-8"))
+
+
+def test_standalone_launcher_runs_the_python_inside_the_app(home, tmp_path, monkeypatch):
+    folder, _ = home
+    bundle = make_bundle(tmp_path)
+    monkeypatch.delenv("GC_PYTHON")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "somewhere-else"))      # 이 맥의 파이썬 설정은 앱에 영향을 주지 않아야 한다
+    served = launcher("serve", GC_BUNDLE=str(bundle))
+    assert served.returncode == 0, served.stderr
+    url, how = served.stdout.split()
+    assert how == "started" and launcher("alive", GC_BUNDLE=str(bundle)).returncode == 0
+    pid = int(read_state(folder / "app.state")["pid"])
+    command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+    assert "gallery_cleaner" in command
+    environ = Path("/proc/%d/environ" % pid)
+    if environ.exists():                                                   # 리눅스에서만 볼 수 있다
+        seen = dict(item.split("=", 1) for item in environ.read_text(encoding="utf-8", errors="replace").split("\0") if "=" in item)
+        assert "PYTHONPATH" not in seen and seen["PYTHONDONTWRITEBYTECODE"] == "1" and seen["PYTHONNOUSERSITE"] == "1"
+        assert seen["GALLERY_CLEANER_BUNDLE"] == str(bundle)
+    # 화면의 안내 글은 ./run.sh 가 아니라 앱 안의 실행기를 가리킨다
+    doctor = page_status(url)["doctor"]
+    assert doctor.endswith(" doctor") and str(bundle / "launch") in doctor and "run.sh" not in doctor
+    assert launcher("stop", GC_BUNDLE=str(bundle)).returncode == 0
+    assert wait_for(lambda: gone(pid), 10)
+
+
+def test_standalone_launcher_explains_what_is_wrong(home, tmp_path, monkeypatch):
+    folder, _ = home
+    monkeypatch.delenv("GC_PYTHON")
+    empty = tmp_path / "empty.app" / "Contents" / "Resources"
+    empty.mkdir(parents=True)
+    broken = launcher("serve", GC_BUNDLE=str(empty))
+    assert broken.returncode == 1 and "온전하지" in broken.stderr and "다시 내려받아" in broken.stderr
+    assert "run.sh" not in broken.stderr
+
+    # 인텔 맥: 앱 안의 파이썬은 Apple Silicon 용이라 실행할 수 없다고 알린다
+    tools = tmp_path / "fakebin"
+    tools.mkdir()
+    for name, body in (("uname", 'echo Darwin'), ("sysctl", 'echo 0')):
+        (tools / name).write_text("#!/bin/sh\n%s\n" % body, encoding="utf-8")
+        (tools / name).chmod(0o755)
+    intel = launcher("serve", GC_BUNDLE=str(make_bundle(tmp_path)), PATH="%s:%s" % (tools, os.environ["PATH"]))
+    assert intel.returncode == 1 and "Apple Silicon" in intel.stderr and "./run.sh" in intel.stderr
+    assert not (folder / "app.state").exists()
+
+
+def test_standalone_launcher_crash_message_does_not_mention_the_terminal(home, tmp_path):
+    folder, _ = home
+    bundle = make_bundle(tmp_path)
+    assert launcher("serve", GC_BUNDLE=str(bundle)).returncode == 0
+    pid = int(read_state(folder / "app.state")["pid"])
+    os.kill(pid, signal.SIGKILL)
+    assert wait_for(lambda: gone(pid), 10)
+    crashed = launcher("why", GC_BUNDLE=str(bundle))
+    assert crashed.stdout.startswith("갤러리 정리가 예기치 않게 꺼졌습니다.") and "app.log" in crashed.stdout
+    assert "run.sh" not in crashed.stdout
+
+
+def test_doctor_command_depends_on_how_the_program_was_started(monkeypatch):
+    from gallery_cleaner import paths
+
+    monkeypatch.delenv("GALLERY_CLEANER_BUNDLE", raising=False)
+    assert paths.bundle_dir() == "" and paths.doctor_command() == "./run.sh doctor"
+    monkeypatch.setenv("GALLERY_CLEANER_BUNDLE", "/Applications/갤러리 정리.app/Contents/Resources")
+    assert paths.doctor_command() == "'/Applications/갤러리 정리.app/Contents/Resources/launch' doctor"
+
+
+def test_notices_list_every_bundled_package_with_its_licence(tmp_path):
+    sys.path.insert(0, str(MACAPP))
+    try:
+        import notices
+    finally:
+        sys.path.remove(str(MACAPP))
+    site = tmp_path / "site-packages"
+    one = site / "alpha-1.2.dist-info"
+    (one / "licenses").mkdir(parents=True)
+    (one / "METADATA").write_text("Metadata-Version: 2.4\nName: alpha\nVersion: 1.2\nLicense-Expression: MIT\n", encoding="utf-8")
+    (one / "licenses" / "LICENSE").write_text("MIT", encoding="utf-8")
+    two = site / "beta-3.dist-info"
+    two.mkdir(parents=True)
+    (two / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: beta\nVersion: 3\nClassifier: License :: OSI Approved :: BSD License\n", encoding="utf-8")
+    (two / "COPYING.txt").write_text("BSD", encoding="utf-8")
+    text = notices.render(site, "3.12.13")
+    assert "- alpha 1.2 — MIT\n    python/lib/python3.12/site-packages/alpha-1.2.dist-info/licenses/LICENSE" in text
+    assert "- beta 3 — BSD License\n    python/lib/python3.12/site-packages/beta-3.dist-info/COPYING.txt" in text
+    assert "CPython 3.12.13" in text and "GPLv2" in text and "THIRD" not in text
+
+
 def test_applet_script_is_ascii_and_balanced():
     source = (MACAPP / "applet.applescript").read_text(encoding="utf-8")
     source.encode("ascii")                                            # 한글이 섞이면 osacompile 이 글자를 깨뜨릴 수 있다

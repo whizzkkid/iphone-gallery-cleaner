@@ -143,6 +143,7 @@ class App:
             # 저장해 둔 로그인이 있으면 가린 Apple ID 만 보여 준다
             "icloud": {"available": icloud_ok, "note": icloud_note, "saved": icloud.mask(saved) if saved else ""},
             "heif": imaging.HEIF_OK,
+            "doctor": paths.doctor_command(),   # 환경 점검 명령 (안내 글에 쓴다)
             "model_ready": clipmodel.is_downloaded(),
             "use_ai": self.use_ai,
             "source": None,

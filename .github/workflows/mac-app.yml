@@ -1,0 +1,98 @@
+# 내려받아 바로 쓰는 독립 실행형 맥 앱을 만든다.
+#   - main 에 올라오거나 풀 리퀘스트가 열리면: 테스트 → 앱 만들기 → 만든 앱을 실제로 켜 보기 → 결과물(Artifacts)로 보관
+#   - v0.5.0 같은 태그를 올리면: 위에 더해 GitHub 릴리스를 만들고 디스크 이미지를 올린다
+name: 맥 앱
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 테스트
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: 테스트 실행
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet -r requirements.txt pytest
+          "$RUNNER_TEMP/venv/bin/python" -m pytest tests -q
+
+  build:
+    name: 독립 실행형 맥 앱 (Apple Silicon)
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: 도구 준비 (uv)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet "uv==0.11.32"
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/tools/bin/uv" "$RUNNER_TEMP/bin/uv"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sw_vers
+          uname -m
+      - name: 앱 만들기
+        run: bash tools/macapp/build_standalone.sh dist
+      - name: 만든 앱 확인 (서명, 구성 요소, 스캔, 켜고 끄기, 디스크 이미지, 창 열기)
+        env:
+          GC_CHECK_GUI: "1"
+          GC_CHECK_SHOT: ${{ runner.temp }}/app-window.png
+        run: bash tools/macapp/check_standalone.sh "dist/갤러리 정리.app" dist/GalleryCleaner-macos-arm64.dmg
+      - name: 결과물 보관 (디스크 이미지)
+        uses: actions/upload-artifact@v7
+        with:
+          name: GalleryCleaner-macos-arm64
+          path: |
+            dist/GalleryCleaner-macos-arm64.dmg
+            dist/GalleryCleaner-macos-arm64.dmg.sha256
+          if-no-files-found: error
+      - name: 결과물 보관 (앱 창 화면 캡처)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-window
+          path: ${{ runner.temp }}/app-window.png
+          if-no-files-found: ignore
+
+  release:
+    name: 릴리스에 올리기
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: GalleryCleaner-macos-arm64
+          path: dist
+      - name: 릴리스 만들기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' gallery_cleaner/__init__.py)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "태그($TAG)와 프로그램 버전($version)이 다릅니다."
+            exit 1
+          fi
+          (cd dist && sha256sum -c GalleryCleaner-macos-arm64.dmg.sha256)
+          gh release create "$TAG" dist/GalleryCleaner-macos-arm64.dmg dist/GalleryCleaner-macos-arm64.dmg.sha256 \
+            --verify-tag --title "갤러리 정리 $version" --notes-file tools/macapp/release-notes.md

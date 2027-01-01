@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 from pathlib import Path
 
 
@@ -11,6 +12,22 @@ def app_dir() -> Path:
     path = Path(base) if base else Path.home() / ".gallery-cleaner"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def bundle_dir() -> str:
+    """내려받아 쓰는 독립 실행형 맥 앱으로 실행 중이면 앱의 Contents/Resources 폴더, 아니면 빈 글.
+
+    앱 안의 실행기(tools/macapp/launcher.sh)가 환경 변수로 알려 준다.
+    """
+    return os.environ.get("GALLERY_CLEANER_BUNDLE", "")
+
+
+def doctor_command() -> str:
+    """환경 점검을 실행하는 터미널 명령. 화면의 안내 글에 쓴다."""
+    bundle = bundle_dir()
+    if bundle:
+        return "%s doctor" % shlex.quote(os.path.join(bundle, "launch"))
+    return "./run.sh doctor"
 
 
 def models_dir() -> Path:

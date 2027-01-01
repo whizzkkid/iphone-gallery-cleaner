@@ -12,7 +12,7 @@ import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import categories, clipmodel, imaging, phash, quality
+from . import categories, clipmodel, imaging, paths, phash, quality
 from .library import ANALYSIS_VERSION, Library
 from .sources.base import Source, SourceStopped
 from .store import Item
@@ -335,14 +335,14 @@ class Scanner:
         if failed >= 20 and failed * 2 >= done:
             notes.append(
                 "사진 %d장 중 %d장을 사진 앱에서 불러오지 못했습니다. "
-                "터미널에서 ./run.sh doctor 를 실행하면 원인을 확인할 수 있습니다." % (done, failed)
+                "터미널에서 %s 를 실행하면 원인을 확인할 수 있습니다." % (done, failed, paths.doctor_command())
             )
         if lowres:
             notes.append(
                 "%d장은 큰 이미지를 받지 못해 작은 미리보기로 분석했습니다. 이 사진들은 흐림 판정에서 빠집니다." % lowres
             )
             if lowres >= 20 and lowres * 2 >= done and len(notes) == 1:
-                notes.append("대부분이 그렇다면 터미널에서 ./run.sh doctor 를 실행해 원인을 확인해 주세요.")
+                notes.append("대부분이 그렇다면 터미널에서 %s 를 실행해 원인을 확인해 주세요." % paths.doctor_command())
         if notes:
             self._set(warning=" ".join(([self.warning] if self.warning else []) + notes))
 
