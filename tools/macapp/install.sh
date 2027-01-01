@@ -40,7 +40,11 @@ if [ -e "$APP" ]; then
     echo "그 앱의 이름을 바꾸거나, 넣을 폴더를 따로 적어 주세요. 예: ./run.sh app ~/Desktop"
     exit 1
   fi
-  running() { ps ax -o command= | grep -F -- "$APP/Contents/MacOS/" | grep -v grep >/dev/null; }
+  # ps 는 글자 설정(LANG, LC_ALL)이 UTF-8 이 아니면 한글 경로를 ? 나 \M-… 로 바꿔 보여 줘서 아래 grep 이 못 찾는다.
+  # 그래서 이 컴퓨터에 있는 UTF-8 설정을 골라 그것으로 부른다. (맥에는 en_US.UTF-8 이 늘 있다)
+  PS_LOCALE="$(locale -a 2>/dev/null | grep -i -E '^(en_US|C)\.utf-?8$' | head -n 1 || true)"
+  commands() { if [ -n "$PS_LOCALE" ]; then LC_ALL="$PS_LOCALE" ps ax -o command=; else ps ax -o command=; fi; }
+  running() { commands | grep -F -- "$APP/Contents/MacOS/" | grep -v grep >/dev/null; }
   if running; then
     echo "실행 중인 갤러리 정리를 끝내는 중입니다…"
     /bin/bash "$HERE/launcher.sh" stop || true
