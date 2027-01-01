@@ -67,12 +67,18 @@ while IFS= read -r -d '' file; do
   # 여러 종류가 든 파일(앱 스크립트 실행기)은 arm64 쪽만 본다
   need="$(vtool -arch arm64 -show-build "$file" 2>/dev/null | awk '$1 == "minos" || $1 == "version" { print $2; exit }')"
   [ -n "$need" ] || continue
+  if [ "${file#$APP/}" = "Contents/MacOS/applet" ]; then
+    # 창을 띄우는 앱 스크립트 실행기: macOS 가 자기 버전에 맞춰 만들어 준 것이라 큰 버전만 비교한다
+    echo "앱 스크립트 실행기: macOS $need 용"
+    [ "${need%%.*}" -le "${MIN%%.*}" ] || die "앱 스크립트 실행기가 최소 macOS $MIN 보다 높은 버전(macOS $need)용입니다"
+    continue
+  fi
   if [ "$(number "$need")" -gt "$highest" ]; then
     highest="$(number "$need")"
     highest_file="${file#$APP/} (macOS $need)"
   fi
 done < <(find "$APP" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -100 \) -print0)
-echo "실행 파일 ${count}개. 가장 높은 요구: ${highest_file}"
+echo "실행 파일 ${count}개. 구성 요소 가운데 가장 높은 요구: ${highest_file}"
 [ "$count" -gt 20 ] || die "실행 파일이 너무 적습니다 (${count}개)"
 [ "$highest" -le "$(number "$MIN")" ] || die "최소 macOS $MIN 보다 높은 버전을 요구하는 파일이 있습니다: $highest_file"
 

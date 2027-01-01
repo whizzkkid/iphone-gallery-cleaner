@@ -4,7 +4,9 @@
 #
 # ./run.sh app 이 만드는 앱은 프로그램 폴더의 전용 환경(.venv)을 부르는 작은 실행기다.
 # 이 스크립트가 만드는 앱은 파이썬, 구성 요소, 프로그램을 모두 앱 안에 담아서
-# 터미널이나 파이썬이 없는 다른 맥에서도 열린다. Apple Silicon 맥, macOS 14 이상용.
+# 터미널이나 파이썬이 없는 다른 맥에서도 열린다. Apple Silicon 맥용.
+# 쓸 수 있는 macOS 버전은 구성 요소가 요구하는 14 와, 앱을 만든 맥의 macOS 가운데 높은 쪽부터다
+# (창을 띄우는 앱 스크립트 실행기를 macOS 가 자기 버전에 맞춰 만들어 주기 때문이다).
 #
 # 필요한 것: Apple Silicon 맥, uv (https://docs.astral.sh/uv/).
 # 보통은 GitHub Actions 가 실행한다 (.github/workflows/mac-app.yml).
@@ -21,14 +23,14 @@ HERE="$REPO/tools/macapp"
 . "$HERE/applet.sh"      # NAME, BUNDLE_ID, MARK, make_applet, sign_app
 
 PYTHON_VERSION="3.12"
-MIN_MACOS="14.0"         # 구성 요소 가운데 가장 높은 요구 사항(onnxruntime)에 맞춘다
+COMPONENT_MIN="14.0"     # 구성 요소 가운데 가장 높은 요구 사항(onnxruntime)
 DMG_NAME="GalleryCleaner-macos-arm64.dmg"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
   echo "독립 실행형 맥 앱은 Apple Silicon 맥에서만 만들 수 있습니다."
   exit 1
 fi
-for tool in osacompile plutil codesign hdiutil xattr ditto uv; do
+for tool in osacompile plutil codesign hdiutil xattr ditto vtool uv; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "필요한 도구($tool)를 찾을 수 없습니다.  uv 는 https://docs.astral.sh/uv/ 의 안내대로 설치합니다."
     exit 1
@@ -48,6 +50,13 @@ RES="$APP/Contents/Resources"
 
 echo "[1/7] 앱 뼈대 (창을 띄우는 앱 스크립트, 아이콘, 이름)"
 make_applet "$APP" "$VERSION"
+# 앱 스크립트 실행기는 이 맥의 macOS 에 맞춰 만들어진다. 그 (큰) 버전이 구성 요소의 요구보다 높으면 그것이 최소 버전이다.
+STUB_MIN="$(vtool -arch arm64 -show-build "$APP/Contents/MacOS/applet" 2>/dev/null | awk '$1 == "minos" || $1 == "version" { print $2; exit }')"
+MIN_MACOS="$COMPONENT_MIN"
+if [ -n "$STUB_MIN" ] && [ "${STUB_MIN%%.*}" -gt "${COMPONENT_MIN%%.*}" ]; then
+  MIN_MACOS="${STUB_MIN%%.*}.0"
+fi
+echo "      앱 스크립트 실행기: macOS ${STUB_MIN:-?} 용 → 이 앱은 macOS $MIN_MACOS 이상"
 plutil -replace LSMinimumSystemVersion -string "$MIN_MACOS" "$APP/Contents/Info.plist"
 
 echo "[2/7] 파이썬 $PYTHON_VERSION"
@@ -64,8 +73,8 @@ RUNPY="${GC_BUILD_RUN_PYTHON:-$PY}"
 FULL_VERSION="$("$RUNPY" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
 
 echo "[3/7] 구성 요소 (requirements.txt)"
-# 이 맥의 macOS 버전이 아니라 MIN_MACOS 에서 돌아가는 배포본을 고른다
-MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" uv pip install --quiet --python "$RUNPY" --target "$SITE" \
+# 이 맥의 macOS 버전이 아니라 COMPONENT_MIN 에서도 돌아가는 배포본을 고른다
+MACOSX_DEPLOYMENT_TARGET="$COMPONENT_MIN" uv pip install --quiet --python "$RUNPY" --target "$SITE" \
   --python-platform aarch64-apple-darwin --python-version "$FULL_VERSION" -r "$REPO/requirements.txt"
 
 echo "[4/7] 쓰지 않는 것 덜어내기"
@@ -91,7 +100,7 @@ cp "$REPO/LICENSE" "$RES/app/LICENSE"
   echo "갤러리 정리 $VERSION (독립 실행형 맥 앱)"
   echo "만든 날: $(date -u '+%Y-%m-%d %H:%M UTC')"
   echo "소스: https://github.com/whizzkkid/iphone-gallery-cleaner  ${GITHUB_SHA:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo '?')}"
-  echo "파이썬 $FULL_VERSION, arm64, macOS $MIN_MACOS 이상"
+  echo "파이썬 $FULL_VERSION, arm64, macOS $MIN_MACOS 이상 (만든 곳: macOS $(sw_vers -productVersion 2>/dev/null || echo '?'))"
 } > "$RES/app/BUILD.txt"
 
 # 앱 → 앱 안의 실행기
@@ -137,7 +146,7 @@ done
 
 FINISHED="yes"
 echo ""
-echo "만들었습니다 (갤러리 정리 $VERSION, 파이썬 $FULL_VERSION)"
+echo "만들었습니다 (갤러리 정리 $VERSION, 파이썬 $FULL_VERSION, macOS $MIN_MACOS 이상)"
 echo "  앱:          $OUT/$NAME.app  ($(du -sh "$OUT/$NAME.app" | cut -f1))"
 echo "  디스크 이미지: $OUT/$DMG_NAME  ($(du -sh "$OUT/$DMG_NAME" | cut -f1))"
 echo "  확인:        bash tools/macapp/check_standalone.sh \"$OUT/$NAME.app\" \"$OUT/$DMG_NAME\""

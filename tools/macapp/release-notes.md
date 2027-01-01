@@ -1,6 +1,6 @@
 ## 내려받아 쓰는 맥 앱
 
-**GalleryCleaner-macos-arm64.dmg** 를 내려받으세요. Apple Silicon(M1 이후) 맥, macOS 14 이상에서 쓸 수 있습니다. 터미널이나 파이썬은 필요 없습니다.
+**GalleryCleaner-macos-arm64.dmg** 를 내려받으세요. Apple Silicon(M1 이후) 맥, macOS 15 이상에서 쓸 수 있습니다. 터미널이나 파이썬은 필요 없습니다.
 
 1. 내려받은 파일을 열고, **갤러리 정리**를 **Applications(응용 프로그램)** 폴더로 끌어다 놓습니다.
 2. 응용 프로그램 폴더에서 **갤러리 정리**를 엽니다.
